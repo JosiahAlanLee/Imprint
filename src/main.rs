@@ -1,0 +1,308 @@
+mod blob;
+use anyhow::{bail, ensure, Context, Result};
+use imprint_diagnostics::{inspect, Fingerprint};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    env,
+    fs::{self, File},
+    io::Write,
+    path::{Component, Path},
+    process::Command,
+};
+
+const HELP: &str =
+    "imprint import ALBUM | verify ALBUM | export ALBUM NEW_SITE | audit SITE | inspect FILE | check-blob FILE PDS_HOST DID";
+const MANIFEST: &str = "imprint.json";
+#[derive(Serialize, Deserialize)]
+struct Release {
+    version: u32,
+    title: String,
+    artist: String,
+    catalogue_number: String,
+    notes: String,
+    tracks: Vec<Track>,
+}
+#[derive(Serialize, Deserialize)]
+struct Track {
+    file: String,
+    title: String,
+    artist: String,
+    seconds: f64,
+    master: Fingerprint,
+}
+#[derive(Serialize, Deserialize)]
+struct Asset {
+    file: String,
+    fingerprint: Fingerprint,
+}
+
+fn local(dir: &Path, name: &str) -> Result<File> {
+    let mut parts = Path::new(name).components();
+    ensure!(
+        matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none(),
+        "invalid filename {name}"
+    );
+    let path = dir.join(name);
+    ensure!(
+        path.symlink_metadata()?.is_file(),
+        "expected regular file {name}"
+    );
+    Ok(File::open(path)?)
+}
+
+fn probe(path: &Path) -> Result<(f64, Value)> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=codec_name:format=duration:format_tags=title,artist,album,album_artist",
+            "-of",
+            "json",
+        ])
+        .arg(path.canonicalize()?)
+        .output()
+        .context("launch ffprobe")?;
+    ensure!(out.status.success(), "ffprobe failed on {}", path.display());
+    let info: Value = serde_json::from_slice(&out.stdout)?;
+    ensure!(
+        info["streams"][0]["codec_name"].is_string(),
+        "no audio in {}",
+        path.display()
+    );
+    let duration: f64 = info["format"]["duration"]
+        .as_str()
+        .context("missing duration")?
+        .parse()?;
+    ensure!(duration.is_finite() && duration > 0., "invalid duration");
+    Ok((duration, info["format"]["tags"].clone()))
+}
+fn tag(tags: &Value, key: &str) -> Option<String> {
+    tags.as_object()?
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))?
+        .1
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+}
+fn import(dir: &Path) -> Result<()> {
+    let dest = dir.join(MANIFEST);
+    ensure!(!dest.try_exists()?, "manifest exists, preserving edits");
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ext = path
+            .extension()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if entry.file_type()?.is_file()
+            && matches!(
+                ext.as_str(),
+                "wav" | "flac" | "aif" | "aiff" | "mp3" | "ogg" | "opus" | "m4a" | "aac"
+            )
+        {
+            files.push(
+                entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("filename is not UTF-8"))?,
+            );
+        }
+    }
+    files.sort();
+    ensure!(!files.is_empty(), "no supported audio files");
+    let mut release = Release {
+        version: 1,
+        title: dir
+            .canonicalize()?
+            .file_name()
+            .context("missing album directory name")?
+            .to_string_lossy()
+            .into_owned(),
+        artist: String::new(),
+        catalogue_number: String::new(),
+        notes: String::new(),
+        tracks: vec![],
+    };
+    for file in files {
+        let path = dir.join(&file);
+        let (seconds, tags) = probe(&path)?;
+        let artist = tag(&tags, "artist").unwrap_or_default();
+        if release.tracks.is_empty() {
+            release.title = tag(&tags, "album").unwrap_or(release.title);
+            release.artist = tag(&tags, "album_artist").unwrap_or_else(|| artist.clone());
+        }
+        let title = tag(&tags, "title")
+            .unwrap_or_else(|| path.file_stem().unwrap().to_string_lossy().into_owned());
+        let master = inspect(local(dir, &file)?)?;
+        release.tracks.push(Track {
+            file,
+            title,
+            artist,
+            seconds,
+            master,
+        });
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(&mut temp, &release)?;
+    temp.flush()?;
+    temp.persist_noclobber(&dest)?;
+    println!(
+        "Imported {} tracks into {}",
+        release.tracks.len(),
+        dest.display()
+    );
+    Ok(())
+}
+
+fn verified(dir: &Path) -> Result<Release> {
+    let release: Release = serde_json::from_reader(local(dir, MANIFEST)?)?;
+    ensure!(
+        release.version == 1 && !release.tracks.is_empty(),
+        "unsupported or empty release"
+    );
+    for t in &release.tracks {
+        t.master
+            .verify(local(dir, &t.file)?)
+            .with_context(|| format!("master changed: {}", t.file))?;
+    }
+    Ok(release)
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+fn asset(dir: &Path, file: String) -> Result<Asset> {
+    Ok(Asset {
+        fingerprint: inspect(local(dir, &file)?)?,
+        file,
+    })
+}
+fn export(dir: &Path, dest: &Path) -> Result<()> {
+    ensure!(!dest.try_exists()?, "choose a new site directory");
+    let release = verified(dir)?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let temp = tempfile::tempdir_in(parent)?;
+    let site = temp.path();
+    let mut assets = vec![];
+    let mut page = include_str!("header.html").replace("{{title}}", &escape(&release.title));
+    page.push_str(&format!(
+        "<header>IMPRINT &nbsp; / &nbsp; {}</header><h1>{}</h1><h2>{}</h2><p>{}</p>",
+        escape(&release.catalogue_number),
+        escape(&release.title),
+        escape(&release.artist),
+        escape(&release.notes)
+    ));
+    for (i, t) in release.tracks.iter().enumerate() {
+        let num = i + 1;
+        let file = format!("{num:02}.mp3");
+        let output = site.join(&file);
+        let status = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-xerror",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+            ])
+            .arg(dir.join(&t.file).canonicalize()?)
+            .args([
+                "-map",
+                "0:a:0",
+                "-map_metadata",
+                "-1",
+                "-map_metadata:s:a",
+                "-1",
+                "-map_chapters",
+                "-1",
+                "-ac",
+                "2",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "320k",
+            ])
+            .arg(site.canonicalize()?.join(&file))
+            .status()?;
+        ensure!(status.success(), "encoding failed for {}", t.file);
+        let (seconds, _) = probe(&output)?;
+        ensure!(
+            (seconds - t.seconds).abs() < 1.0,
+            "duration mismatch for {}",
+            t.file
+        );
+        t.master.verify(local(dir, &t.file)?)?;
+        assets.push(asset(site, file.clone())?);
+        let secs = seconds.round() as u64;
+        page.push_str(&format!("<article><strong>{num:02} &nbsp; {}</strong><span>{}:{:02}</span><div>{}</div><audio controls preload=none src=\"{file}\"></audio><a href=\"{file}\" download>MP3 ↓</a></article>",escape(&t.title),secs/60,secs%60,escape(&t.artist)));
+    }
+    page.push_str(
+        "<footer><a href=\"checksums.json\">Verify files · SHA-256 / CID</a></footer></main>",
+    );
+    fs::write(site.join("index.html"), page)?;
+    assets.push(asset(site, "index.html".into())?);
+    fs::write(
+        site.join("checksums.json"),
+        serde_json::to_vec_pretty(&assets)?,
+    )?;
+    audit(site)?;
+    fs::rename(site, dest)?;
+    println!("Ready at {}", dest.display());
+    Ok(())
+}
+
+fn audit(site: &Path) -> Result<()> {
+    let assets: Vec<Asset> = serde_json::from_reader(local(site, "checksums.json")?)?;
+    ensure!(assets.len() >= 2, "incomplete checksums");
+    for (i, a) in assets.iter().enumerate() {
+        let expected = if i + 1 == assets.len() {
+            "index.html".into()
+        } else {
+            format!("{:02}.mp3", i + 1)
+        };
+        ensure!(a.file == expected, "missing or unexpected asset {expected}");
+        a.fingerprint
+            .verify(local(site, &a.file)?)
+            .with_context(|| format!("changed asset {}", a.file))?;
+    }
+    println!("Verified {} site files", assets.len());
+    Ok(())
+}
+fn main() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    match args.as_slice() {
+        [cmd] if cmd == "--help" || cmd == "-h" => println!("{HELP}"),
+        [cmd, path] => {
+            let p = Path::new(path);
+            match cmd.as_str() {
+                "import" => import(p)?,
+                "verify" => println!("Verified {} masters", verified(p)?.tracks.len()),
+                "audit" => audit(p)?,
+                "inspect" => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&inspect(File::open(p)?)?)?
+                ),
+                _ => bail!(HELP),
+            }
+        }
+        [cmd, file, host, did] if cmd == "check-blob" => blob::check(file, host, did)?,
+        [cmd, dir, dest] if cmd == "export" => export(Path::new(dir), Path::new(dest))?,
+        _ => bail!(HELP),
+    }
+    Ok(())
+}
