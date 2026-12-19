@@ -130,3 +130,34 @@ printf 'HTTP %s' "$STATUS" >&2
         assert_eq!(output.status.success(), ok, "{output:?}");
     }
 }
+
+#[test]
+fn preview_is_offline_and_binds_public_bytes() {
+    let tmp = album();
+    let dir = tmp.path();
+    let did = "did:plc:abcdefghijklmnopqrstuvwx";
+    run(dir, &["plan", "masters", did, "staged"], true);
+    run(dir, &["plan", "masters", did, "staged"], false);
+    let bytes = fs::read(dir.join("staged/publication.json")).unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["did"], did);
+    assert_eq!(v["tracks"].as_array().unwrap().len(), 2);
+    assert_ne!(v["tracks"][0]["key"], v["tracks"][1]["key"]);
+    assert_eq!(v["tracks"][0]["artist"], "A & B");
+    assert!(v["tracks"][0].get("master").is_none());
+    run(dir, &["audit", "staged/site"], true);
+    run(
+        dir,
+        &["publish", "staged", "--public", "wrong-digest"],
+        false,
+    );
+    let hash = imprint_diagnostics::inspect(&bytes[..]).unwrap().sha256;
+    fs::write(dir.join("staged/site/02.mp3"), "changed").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_imprint"))
+        .current_dir(dir)
+        .args(["publish", "staged", "--public", &hash])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("expected"));
+}

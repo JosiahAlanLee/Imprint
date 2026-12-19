@@ -1,7 +1,7 @@
 # Imprint
 
 Build a self-hosted release from a folder of masters. The CLI works offline
-except when you explicitly request a public blob check. No account, telemetry,
+for import, preview, local verification and static export. No account, telemetry,
 content classification, loudness targets or network approval in the export path.
 
 ## First release
@@ -58,8 +58,66 @@ Record CIDs use a different codec.
 
 Run `cargo test --locked --workspace` and `cargo fmt --all --check`.
 Tests generate temporary audio. The Unix blob test substitutes a local curl
-fixture. No network or credentials are required after dependency download.
+fixture. No external network or credentials are required after dependency download.
 
-Next steps are OAuth, explicit publication previews, retriable plyr.fm track
-and album writes, and separate reports for PDS readback and AppView indexing.
-There is no upload, hosting service, multi-release index or GUI in this build.
+## Optional public publishing
+
+Use a trusted folder with an imported and edited release. Replace the example
+DID with your own account DID. A handle will not work here.
+
+```sh
+imprint plan ./masters did:plc:abcdefghijklmnopqrstuvwx ./release-01
+```
+
+Listen to release-01/site/index.html and review release-01/publication.json.
+This step uses no network. Keep the whole plan directory for recovery. Only
+the site subdirectory is intended for static hosting. The plan captures the
+destination DID, titles, artists, album, durations, creation time, stable record
+keys and fingerprints for the numbered MP3s. An empty track artist inherits
+the release artist. Notes and catalogue number appear on the static site only.
+
+**The next command publishes public audio.** Set PLAN_SHA256 to the 64
+hexadecimal characters printed by the preview. The digest checks for changes
+since review. It is neither a secret nor a signature.
+
+```sh
+imprint publish ./release-01 --public "$PLAN_SHA256"
+```
+
+The CLI verifies every staged file before opening browser OAuth on the same
+machine. Jacquard uses a temporary loopback port and holds tokens in memory.
+Your provider must support localhost clients and the requested create-only
+permissions for fm.plyr.track and fm.plyr.list plus audio/mpeg uploads.
+The authenticated DID must match the plan. No master files are requested.
+Plan for one MP3 and HTTP buffering in RAM. Each MP3 must fit 100 MiB and
+your PDS may impose a smaller limit. Albums support up to 500 tracks.
+
+Publication is incremental. A track may already be public when a later step
+fails. Repeat the **same command and plan** after an interruption. Existing
+records must match exactly. Missing records are created, even if previously
+deleted, so use the read-only commands below when unsure. A fresh plan makes
+new keys and can duplicate a release. There is no automatic rollback.
+
+The publisher compares upload responses with the planned blob metadata,
+reads each record and streams each blob back without credentials, then creates
+the album with ordered URI and CID references. It checks album readback too.
+These checks trust the PDS for record CIDs and do not verify repository
+signatures. Third-party indexing and playback remain separate.
+
+### Read-only follow-up
+
+```sh
+imprint verify-published ./release-01 https://pds.example.org
+imprint indexed ./release-01
+```
+
+Supply your actual HTTPS PDS endpoint. The first command compares public
+records and bytes against the saved plan, without needing the audio files.
+The second checks exact record URIs returned by plyr.fm. An unconfirmed
+result can mean indexing delay, filtering or an API change. Recheck later
+without republishing. Neither command performs writes or uses OAuth.
+
+See [plyr.fm records](https://docs.plyr.fm/lexicons/) and
+[API migration](https://docs.plyr.fm/developers/migrating/).
+Tests exercise a local XRPC server with synthetic data. Browser OAuth and
+live writes still require an end-to-end check on a consenting test account.

@@ -1,4 +1,5 @@
 mod blob;
+mod publish;
 use anyhow::{bail, ensure, Context, Result};
 use imprint_diagnostics::{inspect, Fingerprint};
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use std::{
 };
 
 const HELP: &str =
-    "imprint import ALBUM | verify ALBUM | export ALBUM NEW_SITE | audit SITE | inspect FILE | check-blob FILE PDS_HOST DID";
+    "imprint import ALBUM | verify ALBUM | export ALBUM NEW_SITE | audit SITE | inspect FILE | check-blob FILE PDS_HOST DID | plan ALBUM DID NEW_PLAN | publish PLAN --public SHA256 | verify-published PLAN HTTPS_PDS_URL | indexed PLAN";
 const MANIFEST: &str = "imprint.json";
 #[derive(Serialize, Deserialize)]
 struct Release {
@@ -188,7 +189,7 @@ fn asset(dir: &Path, file: String) -> Result<Asset> {
         file,
     })
 }
-fn export(dir: &Path, dest: &Path) -> Result<()> {
+fn export(dir: &Path, dest: &Path) -> Result<Release> {
     ensure!(!dest.try_exists()?, "choose a new site directory");
     let release = verified(dir)?;
     let parent = dest
@@ -262,8 +263,8 @@ fn export(dir: &Path, dest: &Path) -> Result<()> {
     )?;
     audit(site)?;
     fs::rename(site, dest)?;
-    println!("Ready at {}", dest.display());
-    Ok(())
+    println!("Built site with {} tracks", release.tracks.len());
+    Ok(release)
 }
 
 fn audit(site: &Path) -> Result<()> {
@@ -283,9 +284,20 @@ fn audit(site: &Path) -> Result<()> {
     println!("Verified {} site files", assets.len());
     Ok(())
 }
-fn main() -> Result<()> {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, dir, did, dest] if cmd == "plan" => {
+            publish::plan(Path::new(dir), did, Path::new(dest))?
+        }
+        [cmd, dir, flag, hash] if cmd == "publish" && flag == "--public" => {
+            publish::publish(Path::new(dir), hash).await?
+        }
+        [cmd, dir, endpoint] if cmd == "verify-published" => {
+            publish::verify(Path::new(dir), endpoint).await?
+        }
+        [cmd, dir] if cmd == "indexed" => publish::indexed(Path::new(dir)).await?,
         [cmd] if cmd == "--help" || cmd == "-h" => println!("{HELP}"),
         [cmd, path] => {
             let p = Path::new(path);
@@ -301,7 +313,9 @@ fn main() -> Result<()> {
             }
         }
         [cmd, file, host, did] if cmd == "check-blob" => blob::check(file, host, did)?,
-        [cmd, dir, dest] if cmd == "export" => export(Path::new(dir), Path::new(dest))?,
+        [cmd, dir, dest] if cmd == "export" => {
+            export(Path::new(dir), Path::new(dest))?;
+        }
         _ => bail!(HELP),
     }
     Ok(())
