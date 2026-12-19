@@ -45,20 +45,47 @@ fn valid(s: &str) -> bool {
 fn audio_name(i: usize) -> String {
     format!("{:02}.mp3", i + 1)
 }
+/// Limits from the fm.plyr.track and fm.plyr.list lexicons that need no audio.
+fn check_names<'a>(
+    did: &str,
+    album: &str,
+    tracks: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    ensure!(Did::new(did).is_ok(), "expected a DID, not a handle");
+    ensure!(
+        (1..=500).contains(&tracks.len()),
+        "expected 1–500 tracks in a v1 plan"
+    );
+    ensure!(
+        valid(album) && album.graphemes(true).count() <= 64,
+        "album name must fit 64 graphemes and 256 bytes"
+    );
+    for (i, (title, artist)) in tracks.enumerate() {
+        ensure!(
+            valid(title) && valid(artist),
+            "track {} needs a title and artist of 1–256 bytes",
+            i + 1
+        );
+    }
+    Ok(())
+}
+fn inherited<'a>(artist: &'a str, release: &'a str) -> &'a str {
+    if artist.trim().is_empty() {
+        release
+    } else {
+        artist
+    }
+}
 impl Plan {
     fn check(&self) -> Result<()> {
-        ensure!(
-            self.version == 1 && (1..=500).contains(&self.tracks.len()),
-            "expected 1–500 tracks in a v1 plan"
-        );
-        ensure!(
-            Did::new(self.did.as_str()).is_ok(),
-            "expected a DID, not a handle"
-        );
-        ensure!(
-            valid(&self.album) && self.album.graphemes(true).count() <= 64,
-            "album name must fit 64 graphemes and 256 bytes"
-        );
+        ensure!(self.version == 1, "expected a v1 plan");
+        check_names(
+            &self.did,
+            &self.album,
+            self.tracks
+                .iter()
+                .map(|t| (t.title.as_str(), t.artist.as_str())),
+        )?;
         chrono::DateTime::parse_from_rfc3339(&self.created_at)?;
         let mut keys = HashSet::new();
         for key in std::iter::once(&self.key).chain(self.tracks.iter().map(|t| &t.key)) {
@@ -68,11 +95,6 @@ impl Plan {
             );
         }
         for (i, t) in self.tracks.iter().enumerate() {
-            ensure!(
-                valid(&t.title) && valid(&t.artist),
-                "track {} needs a title and artist of 1–256 bytes",
-                i + 1
-            );
             ensure!(
                 (1..=LIMIT).contains(&t.audio.bytes),
                 "track {} outside plyr.fm 100 MiB limit",
@@ -96,6 +118,17 @@ pub fn plan(dir: &Path, did: &str, dest: &Path) -> Result<()> {
         !dest.try_exists()?,
         "use a new directory, or reuse the previous plan for retries"
     );
+    // Encoding an album takes minutes. Reject what the manifest already shows first.
+    let draft: Release = serde_json::from_reader(local(dir, MANIFEST)?)?;
+    check_names(
+        did,
+        &draft.title,
+        draft
+            .tracks
+            .iter()
+            .map(|t| (t.title.as_str(), inherited(&t.artist, &draft.artist))),
+    )
+    .with_context(|| format!("nothing was encoded, fix the DID or {MANIFEST} and plan again"))?;
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -110,11 +143,7 @@ pub fn plan(dir: &Path, did: &str, dest: &Path) -> Result<()> {
         tracks.push(Item {
             key: keys.next(None).to_string(),
             title: t.title,
-            artist: if t.artist.trim().is_empty() {
-                r.artist.clone()
-            } else {
-                t.artist
-            },
+            artist: inherited(&t.artist, &r.artist).into(),
             duration: t.seconds.round() as u64,
             audio,
         });
@@ -164,7 +193,9 @@ impl<C: XrpcClient + Sync> Writer for Oauth<C> {
 pub async fn publish(dir: &Path, hash: &str) -> Result<()> {
     let bytes = fs::read(dir.join(PLAN))?;
     ensure!(
-        inspect(&bytes[..])?.sha256 == hash,
+        inspect(&bytes[..])?
+            .sha256
+            .eq_ignore_ascii_case(hash.trim()),
         "plan changed or wrong preview digest"
     );
     let plan: Plan = serde_json::from_slice(&bytes)?;

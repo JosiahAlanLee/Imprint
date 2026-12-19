@@ -69,6 +69,9 @@ DID with your own account DID. A handle will not work here.
 imprint plan ./masters did:plc:abcdefghijklmnopqrstuvwx ./release-01
 ```
 
+Plan checks the DID, album name, titles and artists against the plyr.fm
+limits before it encodes anything, so a mistake in imprint.json costs seconds.
+
 Listen to release-01/site/index.html and review release-01/publication.json.
 This step uses no network. Keep the whole plan directory for recovery. Only
 the site subdirectory is intended for static hosting. The plan captures the
@@ -78,7 +81,8 @@ the release artist. Notes and catalogue number appear on the static site only.
 
 **The next command publishes public audio.** Set PLAN_SHA256 to the 64
 hexadecimal characters printed by the preview. The digest checks for changes
-since review. It is neither a secret nor a signature.
+since review. It is neither a secret nor a signature. Letter case and
+surrounding whitespace are ignored.
 
 ```sh
 imprint publish ./release-01 --public "$PLAN_SHA256"
