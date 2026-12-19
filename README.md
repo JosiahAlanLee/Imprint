@@ -121,3 +121,7 @@ See [plyr.fm records](https://docs.plyr.fm/lexicons/) and
 [API migration](https://docs.plyr.fm/developers/migrating/).
 Tests exercise a local XRPC server with synthetic data. Browser OAuth and
 live writes still require an end-to-end check on a consenting test account.
+
+## License
+
+Imprint is licensed under [BSD-3-Clause](LICENSE).
