@@ -153,11 +153,48 @@ fn preview_is_offline_and_binds_public_bytes() {
     );
     let hash = imprint_diagnostics::inspect(&bytes[..]).unwrap().sha256;
     fs::write(dir.join("staged/site/02.mp3"), "changed").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_imprint"))
-        .current_dir(dir)
-        .args(["publish", "staged", "--public", &hash])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("expected"));
+    // A pasted digest may be upper case or carry a newline. Both reach the file check.
+    for digest in [hash.clone(), format!("{}\n", hash.to_uppercase())] {
+        let out = Command::new(env!("CARGO_BIN_EXE_imprint"))
+            .current_dir(dir)
+            .args(["publish", "staged", "--public", &digest])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("expected"));
+    }
+}
+
+#[test]
+fn plan_rejects_metadata_before_encoding() {
+    let tmp = album();
+    let dir = tmp.path();
+    let did = "did:plc:abcdefghijklmnopqrstuvwx";
+    let manifest = dir.join("masters/imprint.json");
+    let original = fs::read_to_string(&manifest).unwrap();
+    let plan = |did: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_imprint"))
+            .current_dir(dir)
+            .args(["plan", "masters", did, "staged"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        // Export prints this line once every track is encoded.
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("Built site"));
+        assert!(!dir.join("staged").exists());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    assert!(plan("alice.example.com").contains("DID"));
+    fs::write(&manifest, original.replace("A & B", " ")).unwrap();
+    let error = plan(did);
+    assert!(error.contains("track 1") && error.contains("imprint.json"));
+    let mut long: Value = serde_json::from_str(&original).unwrap();
+    long["title"] = "a".repeat(65).into();
+    fs::write(&manifest, serde_json::to_vec(&long).unwrap()).unwrap();
+    assert!(plan(did).contains("64 graphemes"));
+    // A track with no artist of its own inherits the release artist.
+    let mut inherit: Value = serde_json::from_str(&original).unwrap();
+    inherit["tracks"][0]["artist"] = "".into();
+    fs::write(&manifest, serde_json::to_vec(&inherit).unwrap()).unwrap();
+    run(dir, &["plan", "masters", did, "staged"], true);
 }
