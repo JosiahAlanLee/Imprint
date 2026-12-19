@@ -198,3 +198,131 @@ fn plan_rejects_metadata_before_encoding() {
     fs::write(&manifest, serde_json::to_vec(&inherit).unwrap()).unwrap();
     run(dir, &["plan", "masters", did, "staged"], true);
 }
+
+/// A PNG with a text chunk, as a camera or editor would leave one.
+fn tagged_png(dir: &Path, name: &str) {
+    assert!(Command::new("ffmpeg")
+        .current_dir(dir)
+        .args(["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64"])
+        .args(["-frames:v", "1", "-update", "1", "plain.png"])
+        .status()
+        .unwrap()
+        .success());
+    let plain = fs::read(dir.join("plain.png")).unwrap();
+    let mut chunk = b"tEXtComment\0secret-cover-tag".to_vec();
+    let mut crc = !0u32;
+    for byte in &chunk {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    let length = (chunk.len() as u32 - 4).to_be_bytes();
+    chunk.extend_from_slice(&(!crc).to_be_bytes());
+    // Signature (8 bytes) and IHDR chunk (25 bytes) come first.
+    let mut out = plain[..33].to_vec();
+    out.extend_from_slice(&length);
+    out.extend_from_slice(&chunk);
+    out.extend_from_slice(&plain[33..]);
+    fs::write(dir.join(name), out).unwrap();
+    fs::remove_file(dir.join("plain.png")).unwrap();
+}
+
+#[test]
+fn cover_tags_and_descriptions() {
+    let tmp = album();
+    let dir = tmp.path();
+    let did = "did:plc:abcdefghijklmnopqrstuvwx";
+    let manifest = dir.join("masters/imprint.json");
+    tagged_png(&dir.join("masters"), "front.png");
+    assert!(
+        String::from_utf8_lossy(&fs::read(dir.join("masters/front.png")).unwrap())
+            .contains("secret-cover-tag")
+    );
+    let mut data: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    // Import writes the new fields empty, ready to edit.
+    assert_eq!(data["cover"], "");
+    assert_eq!(data["tracks"][0]["tags"], serde_json::json!([]));
+    data["cover"] = "front.png".into();
+    data["tags"] = serde_json::json!(["Ambient", "test"]);
+    data["tracks"][0]["description"] = "Line one\nLine <two>".into();
+    data["tracks"][1]["tags"] = serde_json::json!(["solo"]);
+    let edited = serde_json::to_vec(&data).unwrap();
+    fs::write(&manifest, &edited).unwrap();
+
+    run(dir, &["plan", "masters", did, "staged"], true);
+    run(dir, &["audit", "staged/site"], true);
+    let site = dir.join("staged/site");
+    assert_eq!(fs::read_dir(&site).unwrap().count(), 5);
+    let cover = fs::read(site.join("cover.png")).unwrap();
+    assert!(!String::from_utf8_lossy(&cover).contains("secret-cover-tag"));
+    let html = fs::read_to_string(site.join("index.html")).unwrap();
+    assert!(html.contains("<img src=\"cover.png\" alt=\"Cover art\">"));
+    assert!(html.contains("<p>Line one\nLine &lt;two&gt;</p>"));
+
+    let bytes = fs::read(dir.join("staged/publication.json")).unwrap();
+    let plan: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(plan["cover"]["file"], "cover.png");
+    assert_eq!(plan["cover"]["mime"], "image/png");
+    assert_eq!(plan["cover"]["image"]["bytes"], cover.len());
+    assert_eq!(plan["tracks"][0]["description"], "Line one\nLine <two>");
+    // A track with no tags of its own inherits the release tags.
+    assert_eq!(plan["tracks"][0]["tags"], data["tags"]);
+    assert_eq!(plan["tracks"][1]["tags"], serde_json::json!(["solo"]));
+    assert!(plan["tracks"][1].get("description").is_none());
+
+    // A changed cover is caught before sign-in, like changed audio.
+    let hash = imprint_diagnostics::inspect(&bytes[..]).unwrap().sha256;
+    fs::write(site.join("cover.png"), "changed").unwrap();
+    run(dir, &["audit", "staged/site"], false);
+    let out = Command::new(env!("CARGO_BIN_EXE_imprint"))
+        .current_dir(dir)
+        .args(["publish", "staged", "--public", &hash])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("expected"));
+
+    // JPEG covers are staged as cover.jpg.
+    assert!(Command::new("ffmpeg")
+        .current_dir(dir)
+        .args([
+            "-v",
+            "error",
+            "-i",
+            "masters/front.png",
+            "masters/front.JPEG"
+        ])
+        .status()
+        .unwrap()
+        .success());
+    data["cover"] = "front.JPEG".into();
+    fs::write(&manifest, serde_json::to_vec(&data).unwrap()).unwrap();
+    run(dir, &["export", "masters", "jpeg-site"], true);
+    assert!(dir.join("jpeg-site/cover.jpg").is_file());
+    run(dir, &["audit", "jpeg-site"], true);
+
+    // Mistakes in the new fields are rejected before anything is encoded.
+    let rejected = |change: &dyn Fn(&mut Value), expect: &str| {
+        let mut bad: Value = serde_json::from_slice(&edited).unwrap();
+        change(&mut bad);
+        fs::write(&manifest, serde_json::to_vec(&bad).unwrap()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_imprint"))
+            .current_dir(dir)
+            .args(["plan", "masters", did, "rejected"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains(expect), "{stderr}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("Built site"));
+        assert!(!dir.join("rejected").exists());
+    };
+    rejected(&|v| v["cover"] = "front.gif".into(), "PNG or JPEG");
+    rejected(&|v| v["cover"] = "missing.png".into(), "imprint.json");
+    rejected(&|v| v["cover"] = "../front.png".into(), "invalid filename");
+    rejected(&|v| v["tags"] = serde_json::json!(vec!["t"; 21]), "20 tags");
+    rejected(
+        &|v| v["tracks"][1]["description"] = "a".repeat(5001).into(),
+        "5000 bytes",
+    );
+}
