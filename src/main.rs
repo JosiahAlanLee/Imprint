@@ -88,8 +88,15 @@ fn overlay(release: &mut Release, meta: Meta) -> Result<()> {
     // must not leave a half-applied overlay behind for a caller to inspect.
     let mut seen = HashSet::new();
     for m in &meta.tracks {
-        ensure!(!m.file.trim().is_empty(), "metadata track has an empty file");
-        ensure!(seen.insert(m.file.clone()), "duplicate metadata track {}", m.file);
+        ensure!(
+            !m.file.trim().is_empty(),
+            "metadata track has an empty file"
+        );
+        ensure!(
+            seen.insert(m.file.clone()),
+            "duplicate metadata track {}",
+            m.file
+        );
         let matches = release
             .tracks
             .iter()
