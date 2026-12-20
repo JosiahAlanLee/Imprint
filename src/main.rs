@@ -6,6 +6,7 @@ use imprint_diagnostics::{inspect, Fingerprint};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     env,
     fs::{self, File},
     io::Write,
@@ -65,10 +66,12 @@ struct Meta {
     #[serde(default)]
     tracks: Vec<TrackMeta>,
 }
-/// One entry per track, in the order import lists them.
+/// One entry for a source filename. Identity is explicit so reordering the
+/// metadata cannot move text onto a different master.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrackMeta {
+    file: String,
     title: Option<String>,
     artist: Option<String>,
     description: Option<String>,
@@ -81,6 +84,30 @@ fn overlay(release: &mut Release, meta: Meta) -> Result<()> {
         meta.tracks.len(),
         release.tracks.len()
     );
+    // Validate every identity before changing any release fields. A bad file
+    // must not leave a half-applied overlay behind for a caller to inspect.
+    let mut seen = HashSet::new();
+    for m in &meta.tracks {
+        ensure!(
+            !m.file.trim().is_empty(),
+            "metadata track has an empty file"
+        );
+        ensure!(
+            seen.insert(m.file.clone()),
+            "duplicate metadata track {}",
+            m.file
+        );
+        let matches = release
+            .tracks
+            .iter()
+            .filter(|t| t.file.as_str() == m.file.as_str())
+            .count();
+        ensure!(
+            matches == 1,
+            "metadata track {} matches {matches} masters, expected exactly one",
+            m.file
+        );
+    }
     for (field, value) in [
         (&mut release.title, meta.title),
         (&mut release.artist, meta.artist),
@@ -95,7 +122,14 @@ fn overlay(release: &mut Release, meta: Meta) -> Result<()> {
     if let Some(v) = meta.tags {
         release.tags = v;
     }
-    for (t, m) in release.tracks.iter_mut().zip(meta.tracks) {
+    for m in meta.tracks {
+        let Some(t) = release
+            .tracks
+            .iter_mut()
+            .find(|t| t.file.as_str() == m.file.as_str())
+        else {
+            bail!("metadata track {} disappeared during import", m.file);
+        };
         for (field, value) in [
             (&mut t.title, m.title),
             (&mut t.artist, m.artist),

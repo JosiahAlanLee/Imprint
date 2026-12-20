@@ -351,8 +351,14 @@ fn another_program_supplies_metadata_and_reads_events() {
     let tmp = masters();
     let p = tmp.path();
     let manifest = p.join("masters/imprint.json");
-    // A mistyped field or a track too many is refused before anything is written.
-    for bad in [r#"{"titel":"x"}"#, r#"{"tracks":[{},{},{}]}"#] {
+    // Mistyped fields, missing identities, duplicates and unknown files are
+    // refused before anything is written.
+    for bad in [
+        r#"{"titel":"x"}"#,
+        r#"{"tracks":[{},{},{}]}"#,
+        r#"{"tracks":[{"file":"01.flac"},{"file":"01.flac"}]}"#,
+        r#"{"tracks":[{"file":"missing.wav"}]}"#,
+    ] {
         fs::write(p.join("bad.json"), bad).unwrap();
         let e = events(p, &["import", "masters", "--meta", "bad.json"], false);
         assert_eq!(e.len(), 1);
@@ -361,7 +367,7 @@ fn another_program_supplies_metadata_and_reads_events() {
     }
     fs::write(
         p.join("meta.json"),
-        r#"{"title":"Deep Water","tags":["ambient"],"tracks":[{"title":"One"},{"title":"Two","description":"Second.","tags":["drone"]}]}"#,
+        r#"{"title":"Deep Water","tags":["ambient"],"tracks":[{"file":"02.wav","title":"Two","description":"Second.","tags":["drone"]},{"file":"01.flac","title":"One"}]}"#,
     )
     .unwrap();
     let e = events(p, &["import", "masters", "--meta", "meta.json"], true);
@@ -371,6 +377,7 @@ fn another_program_supplies_metadata_and_reads_events() {
     let m: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     assert_eq!(m["title"], "Deep Water");
     assert_eq!(m["tracks"][0]["file"], "01.flac");
+    // The metadata listed 02.wav first; identity, not array position, wins.
     assert_eq!(m["tracks"][0]["title"], "One");
     // Fields the metadata leaves out keep what the files say.
     assert_eq!(m["artist"], "A & B");

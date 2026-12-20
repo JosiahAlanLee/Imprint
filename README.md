@@ -92,16 +92,19 @@ imprint import ./masters --meta ./meta.json
   "artist": "Pattern Loading",
   "cover": "front.png",
   "tags": ["ambient"],
-  "tracks": [{ "title": "Descent", "description": "First take." }]
+  "tracks": [{ "file": "01.wav", "title": "Descent", "description": "First take." }]
 }
 ```
 
-Every field is optional. The release takes title, artist, catalogue_number,
-notes, cover and tags. Each entry in tracks takes title, artist, description
-and tags, and applies to the track in the same position of the import order.
-Fields left out keep what the audio files say. An unknown field or more entries
-than tracks is an error, and nothing is written. Import still refuses to replace
-a manifest. The same limits apply later, at plan.
+Every release field is optional. The release takes title, artist,
+catalogue_number, notes, cover and tags. Each entry in tracks requires the
+source `file` and takes optional title, artist, description and tags. Entries
+apply by filename, not array position, and may be a subset or in a different
+order. Fields left out keep what the audio files say. An unknown field, an
+unknown or duplicate filename, or more entries than tracks is an error, and
+nothing is written. Import still refuses to replace a manifest. Metadata from
+older positional versions must add each source `file` before it can be reused.
+The same limits apply later, at plan.
 
 **Events.** Put `--json` first and each step is reported as one line of JSON:
 
