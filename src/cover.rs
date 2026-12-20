@@ -47,7 +47,8 @@ pub fn encode(dir: &Path, name: &str, site: &Path) -> Result<&'static str> {
         "-1",
     ]);
     if file.ends_with("jpg") {
-        cmd.args(["-q:v", "2"]);
+        // Metadata stripping alone leaves FFmpeg's encoder-version COM segment.
+        cmd.args(["-flags:v", "+bitexact", "-q:v", "2"]);
     }
     cmd.args(["-update", "1"])
         .arg(site.canonicalize()?.join(file));
