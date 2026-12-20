@@ -103,7 +103,7 @@ fn clean_png(bytes: &[u8]) -> bool {
             return false;
         }
         match kind {
-            b"IHDR" => {},
+            b"IHDR" => {}
             b"IDAT" => seen_idat = true,
             b"IEND" => return len == 0 && seen_idat && next.is_empty(),
             // Image structure and colour information, not text metadata.
