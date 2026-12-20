@@ -90,7 +90,11 @@ fn overlay(release: &mut Release, meta: Meta) -> Result<()> {
     for m in &meta.tracks {
         ensure!(!m.file.trim().is_empty(), "metadata track has an empty file");
         ensure!(seen.insert(m.file.clone()), "duplicate metadata track {}", m.file);
-        let matches = release.tracks.iter().filter(|t| t.file.as_str() == m.file.as_str()).count();
+        let matches = release
+            .tracks
+            .iter()
+            .filter(|t| t.file.as_str() == m.file.as_str())
+            .count();
         ensure!(
             matches == 1,
             "metadata track {} matches {matches} masters, expected exactly one",
@@ -112,7 +116,11 @@ fn overlay(release: &mut Release, meta: Meta) -> Result<()> {
         release.tags = v;
     }
     for m in meta.tracks {
-        let Some(t) = release.tracks.iter_mut().find(|t| t.file.as_str() == m.file.as_str()) else {
+        let Some(t) = release
+            .tracks
+            .iter_mut()
+            .find(|t| t.file.as_str() == m.file.as_str())
+        else {
             bail!("metadata track {} disappeared during import", m.file);
         };
         for (field, value) in [
