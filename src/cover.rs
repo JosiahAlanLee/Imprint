@@ -107,9 +107,8 @@ fn clean_png(bytes: &[u8]) -> bool {
             b"IDAT" => seen_idat = true,
             b"IEND" => return len == 0 && seen_idat && next.is_empty(),
             // Image structure and colour information, not text metadata.
-            b"PLTE" | b"pHYs" | b"iCCP" | b"gAMA" | b"cHRM" | b"sRGB"
-            | b"sBIT" | b"bKGD" | b"tRNS" | b"hIST" | b"acTL" | b"fcTL"
-            | b"fdAT" => {}
+            b"PLTE" | b"pHYs" | b"iCCP" | b"gAMA" | b"cHRM" | b"sRGB" | b"sBIT" | b"bKGD"
+            | b"tRNS" | b"hIST" | b"acTL" | b"fcTL" | b"fdAT" => {}
             // This includes EXIF, text, timestamps and unknown ancillary chunks.
             _ => return false,
         }
@@ -218,8 +217,16 @@ fn clean_jpeg(bytes: &[u8]) -> bool {
                     // EXIF/XMP, other application segments and comments.
                     0xe1..=0xef | 0xfe => return false,
                     // Frame, table and coding markers needed by JPEG images.
-                    0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
-                    | 0xc4 | 0xcc | 0xdb | 0xdc | 0xdd | 0xde => {}
+                    0xc0..=0xc3
+                    | 0xc5..=0xc7
+                    | 0xc9..=0xcb
+                    | 0xcd..=0xcf
+                    | 0xc4
+                    | 0xcc
+                    | 0xdb
+                    | 0xdc
+                    | 0xdd
+                    | 0xde => {}
                     _ => return false,
                 }
                 pos = end;
@@ -300,7 +307,10 @@ mod tests {
             &[0xe0, 0xdb, 0xda],
             &[0xff, 0xe1, 0, 4, b'x', b'x', 0xff, 0xd9],
         )));
-        assert!(!clean(&jpeg_with_suffix(&[0xe0, 0xdb, 0xda], &[0xff, 0xd9, 0])));
+        assert!(!clean(&jpeg_with_suffix(
+            &[0xe0, 0xdb, 0xda],
+            &[0xff, 0xd9, 0]
+        )));
         assert!(!clean(&jpeg_with_suffix(&[0xe0, 0xdb, 0xda], &[])));
         assert!(!clean(&jpeg(&[0xe0, 0xdb])));
 
@@ -309,8 +319,8 @@ mod tests {
         assert!(clean(&jpeg_with_suffix(
             &[0xe0, 0xdb, 0xda],
             &[
-                0x11, 0xff, 0x00, 0x22, 0xff, 0xd0, 0x33, 0xff, 0xc4, 0, 4, b'x', b'x',
-                0xff, 0xda, 0, 4, b'x', b'x', 0x44, 0xff, 0xd9,
+                0x11, 0xff, 0x00, 0x22, 0xff, 0xd0, 0x33, 0xff, 0xc4, 0, 4, b'x', b'x', 0xff, 0xda,
+                0, 4, b'x', b'x', 0x44, 0xff, 0xd9,
             ],
         )));
     }
