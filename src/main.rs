@@ -1,4 +1,5 @@
 mod blob;
+mod cover;
 mod publish;
 use anyhow::{bail, ensure, Context, Result};
 use imprint_diagnostics::{inspect, Fingerprint};
@@ -22,6 +23,10 @@ struct Release {
     artist: String,
     catalogue_number: String,
     notes: String,
+    #[serde(default)]
+    cover: String,
+    #[serde(default)]
+    tags: Vec<String>,
     tracks: Vec<Track>,
 }
 #[derive(Serialize, Deserialize)]
@@ -29,6 +34,10 @@ struct Track {
     file: String,
     title: String,
     artist: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    tags: Vec<String>,
     seconds: f64,
     master: Fingerprint,
 }
@@ -131,6 +140,8 @@ fn import(dir: &Path) -> Result<()> {
         artist: String::new(),
         catalogue_number: String::new(),
         notes: String::new(),
+        cover: String::new(),
+        tags: vec![],
         tracks: vec![],
     };
     for file in files {
@@ -148,6 +159,8 @@ fn import(dir: &Path) -> Result<()> {
             file,
             title,
             artist,
+            description: String::new(),
+            tags: vec![],
             seconds,
             master,
         });
@@ -200,9 +213,17 @@ fn export(dir: &Path, dest: &Path) -> Result<Release> {
     let site = temp.path();
     let mut assets = vec![];
     let mut page = include_str!("header.html").replace("{{title}}", &escape(&release.title));
+    let cover = if release.cover.is_empty() {
+        None
+    } else {
+        Some(cover::encode(dir, &release.cover, site)?)
+    };
     page.push_str(&format!(
-        "<header>IMPRINT &nbsp; / &nbsp; {}</header><h1>{}</h1><h2>{}</h2><p>{}</p>",
+        "<header>IMPRINT &nbsp; / &nbsp; {}</header>{}<h1>{}</h1><h2>{}</h2><p>{}</p>",
         escape(&release.catalogue_number),
+        cover.map_or(String::new(), |file| format!(
+            "<img src=\"{file}\" alt=\"Cover art\">"
+        )),
         escape(&release.title),
         escape(&release.artist),
         escape(&release.notes)
@@ -250,11 +271,14 @@ fn export(dir: &Path, dest: &Path) -> Result<Release> {
         t.master.verify(local(dir, &t.file)?)?;
         assets.push(asset(site, file.clone())?);
         let secs = seconds.round() as u64;
-        page.push_str(&format!("<article><strong>{num:02} &nbsp; {}</strong><span>{}:{:02}</span><div>{}</div><audio controls preload=none src=\"{file}\"></audio><a href=\"{file}\" download>MP3 ↓</a></article>",escape(&t.title),secs/60,secs%60,escape(&t.artist)));
+        page.push_str(&format!("<article><strong>{num:02} &nbsp; {}</strong><span>{}:{:02}</span><div>{}</div>{}<audio controls preload=none src=\"{file}\"></audio><a href=\"{file}\" download>MP3 ↓</a></article>",escape(&t.title),secs/60,secs%60,escape(&t.artist),if t.description.is_empty(){String::new()}else{format!("<p>{}</p>",escape(&t.description))}));
     }
     page.push_str(
         "<footer><a href=\"checksums.json\">Verify files · SHA-256 / CID</a></footer></main>",
     );
+    if let Some(file) = cover {
+        assets.push(asset(site, file.into())?);
+    }
     fs::write(site.join("index.html"), page)?;
     assets.push(asset(site, "index.html".into())?);
     fs::write(
@@ -270,9 +294,18 @@ fn export(dir: &Path, dest: &Path) -> Result<Release> {
 fn audit(site: &Path) -> Result<()> {
     let assets: Vec<Asset> = serde_json::from_reader(local(site, "checksums.json")?)?;
     ensure!(assets.len() >= 2, "incomplete checksums");
+    // Numbered MP3s, then an optional cover, then the page.
+    let cover = assets.len() >= 3
+        && matches!(
+            assets[assets.len() - 2].file.as_str(),
+            "cover.png" | "cover.jpg"
+        );
+    let tracks = assets.len() - 1 - usize::from(cover);
     for (i, a) in assets.iter().enumerate() {
         let expected = if i + 1 == assets.len() {
             "index.html".into()
+        } else if i == tracks {
+            a.file.clone()
         } else {
             format!("{:02}.mp3", i + 1)
         };

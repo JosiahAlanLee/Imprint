@@ -27,7 +27,16 @@ struct Plan {
     album: String,
     key: String,
     created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cover: Option<Cover>,
     tracks: Vec<Item>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cover {
+    file: String,
+    mime: String,
+    image: Fingerprint,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,8 +44,19 @@ struct Item {
     key: String,
     title: String,
     artist: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
     duration: u64,
     audio: Fingerprint,
+}
+/// Text of one track, as the manifest or the plan holds it.
+struct Names<'a> {
+    title: &'a str,
+    artist: &'a str,
+    description: &'a str,
+    tags: &'a [String],
 }
 
 fn valid(s: &str) -> bool {
@@ -49,7 +69,7 @@ fn audio_name(i: usize) -> String {
 fn check_names<'a>(
     did: &str,
     album: &str,
-    tracks: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
+    tracks: impl ExactSizeIterator<Item = Names<'a>>,
 ) -> Result<()> {
     ensure!(Did::new(did).is_ok(), "expected a DID, not a handle");
     ensure!(
@@ -60,14 +80,37 @@ fn check_names<'a>(
         valid(album) && album.graphemes(true).count() <= 64,
         "album name must fit 64 graphemes and 256 bytes"
     );
-    for (i, (title, artist)) in tracks.enumerate() {
+    for (i, t) in tracks.enumerate() {
         ensure!(
-            valid(title) && valid(artist),
+            valid(t.title) && valid(t.artist),
             "track {} needs a title and artist of 1–256 bytes",
+            i + 1
+        );
+        ensure!(
+            t.description.len() <= 5000
+                && !t.description.chars().any(|c| c.is_control() && c != '\n'),
+            "track {} description must fit 5000 bytes, with no control characters except newlines",
+            i + 1
+        );
+        ensure!(
+            t.tags.len() <= 20 && t.tags.iter().all(|tag| valid(tag) && tag.len() <= 50),
+            "track {} takes at most 20 tags of 1–50 bytes",
             i + 1
         );
     }
     Ok(())
+}
+fn blob(mime: &str, f: &Fingerprint) -> Value {
+    json!({"$type":"blob","ref":{"$link":f.cid},"mimeType":mime,"size":f.bytes})
+}
+/// Read a staged file into memory after checking it against the plan.
+fn staged(site: &Path, name: &str, expected: &Fingerprint) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    local(site, name)?
+        .take(expected.bytes + 1)
+        .read_to_end(&mut data)?;
+    expected.verify(&data[..])?;
+    Ok(data)
 }
 fn inherited<'a>(artist: &'a str, release: &'a str) -> &'a str {
     if artist.trim().is_empty() {
@@ -82,10 +125,20 @@ impl Plan {
         check_names(
             &self.did,
             &self.album,
-            self.tracks
-                .iter()
-                .map(|t| (t.title.as_str(), t.artist.as_str())),
+            self.tracks.iter().map(|t| Names {
+                title: &t.title,
+                artist: &t.artist,
+                description: &t.description,
+                tags: &t.tags,
+            }),
         )?;
+        if let Some(c) = &self.cover {
+            ensure!(
+                cover::kind(&c.file)? == (c.file.as_str(), c.mime.as_str())
+                    && (1..=cover::LIMIT).contains(&c.image.bytes),
+                "cover must be a staged PNG or JPEG within the plyr.fm 10 MB limit"
+            );
+        }
         chrono::DateTime::parse_from_rfc3339(&self.created_at)?;
         let mut keys = HashSet::new();
         for key in std::iter::once(&self.key).chain(self.tracks.iter().map(|t| &t.key)) {
@@ -106,11 +159,36 @@ impl Plan {
     fn uri(&self, collection: &str, key: &str) -> String {
         format!("at://{}/{collection}/{key}", self.did)
     }
+    /// Optional fields are left out when empty, so a plan made before they
+    /// existed still describes the records it already published.
     fn track(&self, t: &Item) -> Value {
-        json!({"$type":TRACK,"createdAt":self.created_at,"title":t.title,"artist":t.artist,"duration":t.duration,"album":self.album,"fileType":"mp3","audioBlob":{"$type":"blob","ref":{"$link":t.audio.cid},"mimeType":"audio/mpeg","size":t.audio.bytes}})
+        let mut v = json!({"$type":TRACK,"createdAt":self.created_at,"title":t.title,"artist":t.artist,"duration":t.duration,"album":self.album,"fileType":"mp3","audioBlob":blob("audio/mpeg",&t.audio)});
+        if !t.description.is_empty() {
+            v["description"] = json!(t.description);
+        }
+        if !t.tags.is_empty() {
+            v["tags"] = json!(t.tags);
+        }
+        self.with_cover(v)
     }
     fn list(&self, items: Vec<Value>) -> Value {
-        json!({"$type":LIST,"listType":"album","name":self.album,"createdAt":self.created_at,"items":items})
+        self.with_cover(json!({"$type":LIST,"listType":"album","name":self.album,"createdAt":self.created_at,"items":items}))
+    }
+    fn with_cover(&self, mut record: Value) -> Value {
+        if let Some(c) = &self.cover {
+            record["imageBlob"] = blob(&c.mime, &c.image);
+        }
+        record
+    }
+    /// Image uploads are requested only for a plan that has a cover.
+    fn scope(&self) -> String {
+        match &self.cover {
+            Some(c) => SCOPE.replace(
+                "blob:audio/mpeg",
+                &format!("blob?accept=audio/mpeg&accept={}", c.mime),
+            ),
+            None => SCOPE.into(),
+        }
     }
 }
 pub fn plan(dir: &Path, did: &str, dest: &Path) -> Result<()> {
@@ -123,11 +201,24 @@ pub fn plan(dir: &Path, did: &str, dest: &Path) -> Result<()> {
     check_names(
         did,
         &draft.title,
-        draft
-            .tracks
-            .iter()
-            .map(|t| (t.title.as_str(), inherited(&t.artist, &draft.artist))),
+        draft.tracks.iter().map(|t| Names {
+            title: &t.title,
+            artist: inherited(&t.artist, &draft.artist),
+            description: &t.description,
+            tags: if t.tags.is_empty() {
+                &draft.tags
+            } else {
+                &t.tags
+            },
+        }),
     )
+    .and_then(|()| {
+        if !draft.cover.is_empty() {
+            cover::kind(&draft.cover)?;
+            local(dir, &draft.cover)?;
+        }
+        Ok(())
+    })
     .with_context(|| format!("nothing was encoded, fix the DID or {MANIFEST} and plan again"))?;
     let parent = dest
         .parent()
@@ -136,6 +227,16 @@ pub fn plan(dir: &Path, did: &str, dest: &Path) -> Result<()> {
     let tmp = tempfile::tempdir_in(parent)?;
     let site = tmp.path().join("site");
     let r = export(dir, &site)?;
+    let cover = if r.cover.is_empty() {
+        None
+    } else {
+        let (file, mime) = cover::kind(&r.cover)?;
+        Some(Cover {
+            file: file.into(),
+            mime: mime.into(),
+            image: inspect(local(&site, file)?)?,
+        })
+    };
     let mut keys = Ticker::new();
     let mut tracks = vec![];
     for (i, t) in r.tracks.into_iter().enumerate() {
@@ -144,6 +245,12 @@ pub fn plan(dir: &Path, did: &str, dest: &Path) -> Result<()> {
             key: keys.next(None).to_string(),
             title: t.title,
             artist: inherited(&t.artist, &r.artist).into(),
+            description: t.description,
+            tags: if t.tags.is_empty() {
+                r.tags.clone()
+            } else {
+                t.tags
+            },
             duration: t.seconds.round() as u64,
             audio,
         });
@@ -154,6 +261,7 @@ pub fn plan(dir: &Path, did: &str, dest: &Path) -> Result<()> {
         album: r.title,
         key: keys.next(None).to_string(),
         created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        cover,
         tracks,
     };
     p.check()?;
@@ -165,16 +273,16 @@ pub fn plan(dir: &Path, did: &str, dest: &Path) -> Result<()> {
 }
 
 trait Writer {
-    async fn upload(&self, bytes: Vec<u8>) -> Result<Value>;
+    async fn upload(&self, bytes: Vec<u8>, mime: &str) -> Result<Value>;
     async fn create(&self, body: Value) -> Result<Value>;
 }
 struct Oauth<C>(C);
 impl<C: XrpcClient + Sync> Writer for Oauth<C> {
-    async fn upload(&self, bytes: Vec<u8>) -> Result<Value> {
+    async fn upload(&self, bytes: Vec<u8>, mime: &str) -> Result<Value> {
         let mut opts = self.0.opts().await;
         opts.extra_headers.push((
             http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("audio/mpeg"),
+            http::HeaderValue::from_str(mime)?,
         ));
         let result = self
             .0
@@ -204,8 +312,11 @@ pub async fn publish(dir: &Path, hash: &str) -> Result<()> {
     for (i, t) in plan.tracks.iter().enumerate() {
         t.audio.verify(local(&site, &audio_name(i))?)?;
     }
+    if let Some(c) = &plan.cover {
+        c.image.verify(local(&site, &c.file)?)?;
+    }
     let opts = AuthorizeOptions {
-        scopes: Scopes::new(SCOPE.into())?,
+        scopes: Scopes::new(plan.scope().into())?,
         ..Default::default()
     };
     let session = OAuthClient::with_memory_store()
@@ -265,7 +376,7 @@ impl Reader {
         ensure!(status == 200, "record lookup failed ({status})");
         Ok(Some(body))
     }
-    async fn verify_audio(&self, did: &str, audio: &Fingerprint) -> Result<()> {
+    async fn verify_blob(&self, did: &str, audio: &Fingerprint) -> Result<()> {
         let mut response = self
             .http
             .get(format!("{}/xrpc/com.atproto.sync.getBlob", self.base))
@@ -274,7 +385,7 @@ impl Reader {
             .await?;
         ensure!(
             response.status() == 200,
-            "audio unavailable ({})",
+            "blob unavailable ({})",
             response.status()
         );
         let mut check = imprint_diagnostics::StreamCheck::new(audio);
@@ -286,67 +397,94 @@ impl Reader {
     }
 }
 
-async fn ensure_record<W: Writer>(
-    reader: &Reader,
-    writer: Option<&W>,
-    plan: &Plan,
-    key: &str,
-    value: Value,
-    audio: Option<(&Path, usize, &Item)>,
-) -> Result<Value> {
-    let collection = value["$type"].as_str().context("missing type")?;
-    let uri = plan.uri(collection, key);
-    let mut found = reader.record(&plan.did, collection, key).await?;
-    let mut created = None;
-    if found.is_none() {
-        let writer = writer.context("record missing from PDS")?;
-        if let Some((site, i, t)) = audio {
-            let mut data = Vec::new();
-            local(site, &audio_name(i))?
-                .take(t.audio.bytes + 1)
-                .read_to_end(&mut data)?;
-            t.audio.verify(&data[..])?;
-            ensure!(
-                writer.upload(data).await? == value["audioBlob"],
-                "uploaded blob metadata differs from preview"
-            );
+/// One publish or read-only pass over a plan.
+struct Job<'a, W> {
+    plan: &'a Plan,
+    site: &'a Path,
+    reader: &'a Reader,
+    writer: Option<&'a W>,
+    cover_sent: bool,
+}
+impl<W: Writer> Job<'_, W> {
+    async fn ensure_record(
+        &mut self,
+        key: &str,
+        value: Value,
+        audio: Option<(usize, &Item)>,
+    ) -> Result<Value> {
+        let (plan, reader) = (self.plan, self.reader);
+        let collection = value["$type"].as_str().context("missing type")?;
+        let uri = plan.uri(collection, key);
+        let mut found = reader.record(&plan.did, collection, key).await?;
+        let mut created = None;
+        if found.is_none() {
+            let writer = self.writer.context("record missing from PDS")?;
+            // One upload serves every record that refers to the cover.
+            if let Some(c) = plan.cover.as_ref().filter(|_| !self.cover_sent) {
+                let data = staged(self.site, &c.file, &c.image)?;
+                ensure!(
+                    writer.upload(data, &c.mime).await? == value["imageBlob"],
+                    "uploaded cover metadata differs from preview"
+                );
+                self.cover_sent = true;
+            }
+            if let Some((i, t)) = audio {
+                let data = staged(self.site, &audio_name(i), &t.audio)?;
+                ensure!(
+                    writer.upload(data, "audio/mpeg").await? == value["audioBlob"],
+                    "uploaded blob metadata differs from preview"
+                );
+            }
+            let body = json!({"repo":plan.did,"collection":collection,"rkey":key,"record":value});
+            let result = writer.create(body).await?;
+            ensure!(result["uri"] == uri, "unexpected create URI");
+            created = Some(result["cid"].clone());
+            found = reader.record(&plan.did, collection, key).await?;
         }
-        let body = json!({"repo":plan.did,"collection":collection,"rkey":key,"record":value});
-        let result = writer.create(body).await?;
-        ensure!(result["uri"] == uri, "unexpected create URI");
-        created = Some(result["cid"].clone());
-        found = reader.record(&plan.did, collection, key).await?;
+        let record = found.context("record unavailable after write, retry with same plan")?;
+        ensure!(
+            record["uri"] == uri && record["value"] == value,
+            "record conflict at {uri}, refusing overwrite"
+        );
+        let cid = record["cid"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("missing record CID")?;
+        if let Some(expected) = created {
+            ensure!(expected == cid, "record CID changed during readback");
+        }
+        if let Some((_, t)) = audio {
+            reader.verify_blob(&plan.did, &t.audio).await?;
+        }
+        println!("Verified {uri} {cid}");
+        Ok(json!({"subject":{"uri":uri,"cid":cid}}))
     }
-    let record = found.context("record unavailable after write, retry with same plan")?;
-    ensure!(
-        record["uri"] == uri && record["value"] == value,
-        "record conflict at {uri}, refusing overwrite"
-    );
-    let cid = record["cid"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .context("missing record CID")?;
-    if let Some(expected) = created {
-        ensure!(expected == cid, "record CID changed during readback");
-    }
-    if let Some((_, _, t)) = audio {
-        reader.verify_audio(&plan.did, &t.audio).await?;
-    }
-    println!("Verified {uri} {cid}");
-    Ok(json!({"subject":{"uri":uri,"cid":cid}}))
 }
 async fn run<W: Writer>(p: &Plan, site: &Path, reader: &Reader, writer: Option<&W>) -> Result<()> {
+    let mut job = Job {
+        plan: p,
+        site,
+        reader,
+        writer,
+        cover_sent: false,
+    };
     let mut items = vec![];
     for (i, t) in p.tracks.iter().enumerate() {
         items.push(
-            ensure_record(reader, writer, p, &t.key, p.track(t), Some((site, i, t)))
+            job.ensure_record(&t.key, p.track(t), Some((i, t)))
                 .await
                 .with_context(|| format!("track {}", i + 1))?,
         );
     }
-    ensure_record(reader, writer, p, &p.key, p.list(items), None)
+    job.ensure_record(&p.key, p.list(items), None)
         .await
         .context("album")?;
+    if let Some(c) = &p.cover {
+        reader
+            .verify_blob(&p.did, &c.image)
+            .await
+            .context("cover")?;
+    }
     Ok(())
 }
 pub async fn verify(dir: &Path, endpoint: &str) -> Result<()> {
@@ -357,7 +495,7 @@ pub async fn verify(dir: &Path, endpoint: &str) -> Result<()> {
 }
 enum NoWrites {}
 impl Writer for NoWrites {
-    async fn upload(&self, _: Vec<u8>) -> Result<Value> {
+    async fn upload(&self, _: Vec<u8>, _: &str) -> Result<Value> {
         match *self {}
     }
     async fn create(&self, _: Value) -> Result<Value> {
