@@ -4,21 +4,72 @@ permissions:
   contents: write
 jobs:
   diagnose:
-    if: github.event.head_commit.message != 'Capture test diagnostics'
+    if: github.event.head_commit.message == 'Diagnose cover encoding'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - name: Capture test output
-        continue-on-error: true
+      - name: Capture FFmpeg image structure
         run: |
-          set -o pipefail
-          cargo test --workspace --locked 2>&1 | tee test-output.txt
-      - name: Commit diagnostics
-        if: always()
+          ffmpeg -v error -f lavfi -i color=c=red:s=64x64 -frames:v 1 -update 1 plain.png
+          ffmpeg -v error -i plain.png front.JPEG
+          ffmpeg -v error -i front.JPEG -map 0:v:0 -frames:v 1 -map_metadata -1 -map_metadata:s:v -1 -q:v 2 -update 1 cover.jpg
+          python3 - <<'PY' > image-diagnostics.txt
+          from pathlib import Path
+          for name in ['plain.png', 'front.JPEG', 'cover.jpg']:
+              data = Path(name).read_bytes()
+              print(name, 'length', len(data), 'first', data[:32].hex(), 'last', data[-32:].hex())
+              if data.startswith(b'PNG'):
+                  pos = 8
+                  while pos + 12 <= len(data):
+                      n = int.from_bytes(data[pos:pos+4], 'big')
+                      kind = data[pos+4:pos+8]
+                      print(' PNG', pos, kind, n)
+                      pos += n + 12
+                      if kind == b'IEND':
+                          print(' PNG trailing', len(data) - pos)
+                          break
+              elif data.startswith(b'ÿØ'):
+                  pos = 2
+                  while pos < len(data):
+                      start = pos
+                      if data[pos] != 0xff:
+                          print(' JPEG expected marker', pos, data[pos:pos+16].hex())
+                          break
+                      while pos < len(data) and data[pos] == 0xff:
+                          pos += 1
+                      marker = data[pos]
+                      pos += 1
+                      print(' JPEG', start, hex(marker))
+                      if marker == 0xd9:
+                          print(' JPEG trailing', len(data) - pos)
+                          break
+                      if marker == 0x01 or 0xd0 <= marker <= 0xd8:
+                          continue
+                      n = int.from_bytes(data[pos:pos+2], 'big')
+                      payload = data[pos+2:pos+n]
+                      print('  length', n, 'payload', payload[:80].hex(), repr(payload[:80]))
+                      pos += n
+                      if marker == 0xda:
+                          while pos < len(data):
+                              if data[pos] != 0xff:
+                                  pos += 1
+                                  continue
+                              while pos < len(data) and data[pos] == 0xff:
+                                  pos += 1
+                              marker2 = data[pos]
+                              if marker2 == 0x00 or 0xd0 <= marker2 <= 0xd7:
+                                  pos += 1
+                                  continue
+                              pos = pos - 1
+                              while data[pos] != 0xff:
+                                  pos -= 1
+                              break
+          PY
+      - name: Commit image diagnostics
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add test-output.txt
-          git commit -m "Capture test diagnostics"
+          git add image-diagnostics.txt
+          git commit -m "Capture image diagnostics"
           git push origin "HEAD:${GITHUB_REF_NAME}"
