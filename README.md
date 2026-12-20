@@ -74,6 +74,73 @@ The independent imprint-diagnostics crate exposes inspect(Read) and
 Fingerprint::verify(Read) for streaming raw CIDv1, SHA-256 and length checks.
 Record CIDs use a different codec.
 
+## Driving Imprint from another program
+
+A front end such as a tracker or editor can run the CLI in place of a person.
+Two additions make that practical. Neither changes what a command does.
+
+**Metadata at import.** Write the text the user typed into a JSON file and
+pass it with `--meta`:
+
+```sh
+imprint import ./masters --meta ./meta.json
+```
+
+```json
+{
+  "title": "Deep Water",
+  "artist": "Pattern Loading",
+  "cover": "front.png",
+  "tags": ["ambient"],
+  "tracks": [{ "title": "Descent", "description": "First take." }]
+}
+```
+
+Every field is optional. The release takes title, artist, catalogue_number,
+notes, cover and tags. Each entry in tracks takes title, artist, description
+and tags, and applies to the track in the same position of the import order.
+Fields left out keep what the audio files say. An unknown field or more entries
+than tracks is an error, and nothing is written. Import still refuses to replace
+a manifest. The same limits apply later, at plan.
+
+**Events.** Put `--json` first and each step is reported as one line of JSON:
+
+```sh
+imprint --json plan ./masters did:plc:abcdefghijklmnopqrstuvwx ./release-01
+```
+
+```
+{"event":"encoded","of":1,"track":1}
+{"event":"audited","files":2}
+{"event":"exported","tracks":1}
+{"event":"planned","plan":"./release-01","publication":{...},"sha256":"..."}
+```
+
+| Event | Sent by | Fields |
+| --- | --- | --- |
+| imported | import | tracks, manifest |
+| verified | verify | tracks |
+| encoded | export, plan | track, of |
+| audited | audit, export, plan | files |
+| exported | export, plan | tracks |
+| planned | plan | plan, sha256, publication |
+| authorizing | publish | did |
+| uploading | publish | track, of, bytes |
+| record | publish, verify-published | uri, cid |
+| complete | publish, verify-published | album |
+| indexed | indexed | uri, status, visible |
+| error | any | message |
+
+A failure is one error event and a non-zero exit status. During publish the
+sign-in library also prints the address to open in a browser as plain text, so
+read lines that start with `{` as events and show the rest to the user.
+inspect and check-blob print as before.
+
+`--json` does not shorten the publish steps. The digest in the planned event
+is the value `publish --public` expects. Show the user the preview and ask
+again before passing it on, because publication is public and cannot be undone
+from here.
+
 ## Development
 
 Run `cargo test --locked --workspace` and `cargo fmt --all --check`.

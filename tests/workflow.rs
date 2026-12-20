@@ -13,7 +13,27 @@ fn run(dir: &Path, args: &[&str], ok: bool) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+/// Run with --json and return the events, one per line of standard output.
+fn events(dir: &Path, args: &[&str], ok: bool) -> Vec<Value> {
+    let out = Command::new(env!("CARGO_BIN_EXE_imprint"))
+        .current_dir(dir)
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.success(), ok, "{args:?}");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
 fn album() -> tempfile::TempDir {
+    let dir = masters();
+    run(dir.path(), &["import", "masters"], true);
+    dir
+}
+fn masters() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join("masters")).unwrap();
     for file in ["02.wav", "01.flac"] {
@@ -38,7 +58,6 @@ fn album() -> tempfile::TempDir {
             .unwrap()
             .success());
     }
-    run(dir.path(), &["import", "masters"], true);
     dir
 }
 #[test]
@@ -325,4 +344,66 @@ fn cover_tags_and_descriptions() {
         &|v| v["tracks"][1]["description"] = "a".repeat(5001).into(),
         "5000 bytes",
     );
+}
+
+#[test]
+fn another_program_supplies_metadata_and_reads_events() {
+    let tmp = masters();
+    let p = tmp.path();
+    let manifest = p.join("masters/imprint.json");
+    // A mistyped field or a track too many is refused before anything is written.
+    for bad in [r#"{"titel":"x"}"#, r#"{"tracks":[{},{},{}]}"#] {
+        fs::write(p.join("bad.json"), bad).unwrap();
+        let e = events(p, &["import", "masters", "--meta", "bad.json"], false);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0]["event"], "error");
+        assert!(!manifest.exists());
+    }
+    fs::write(
+        p.join("meta.json"),
+        r#"{"title":"Deep Water","tags":["ambient"],"tracks":[{"title":"One"},{"title":"Two","description":"Second.","tags":["drone"]}]}"#,
+    )
+    .unwrap();
+    let e = events(p, &["import", "masters", "--meta", "meta.json"], true);
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0]["event"], "imported");
+    assert_eq!(e[0]["tracks"], 2);
+    let m: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(m["title"], "Deep Water");
+    assert_eq!(m["tracks"][0]["file"], "01.flac");
+    assert_eq!(m["tracks"][0]["title"], "One");
+    // Fields the metadata leaves out keep what the files say.
+    assert_eq!(m["artist"], "A & B");
+    assert_eq!(m["tracks"][0]["artist"], "A & B");
+    assert_eq!(m["tracks"][1]["description"], "Second.");
+    // The manifest is still never replaced.
+    events(p, &["import", "masters", "--meta", "meta.json"], false);
+
+    let did = "did:plc:abcdefghijklmnopqrstuvwx";
+    let e = events(p, &["plan", "masters", did, "staged"], true);
+    let names: Vec<_> = e.iter().map(|v| v["event"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        ["encoded", "encoded", "audited", "exported", "planned"]
+    );
+    assert_eq!(e[1]["track"], 2);
+    assert_eq!(e[1]["of"], 2);
+    let planned = &e[4];
+    let bytes = fs::read(p.join("staged/publication.json")).unwrap();
+    assert_eq!(
+        planned["sha256"],
+        imprint_diagnostics::inspect(&bytes[..]).unwrap().sha256
+    );
+    assert_eq!(
+        planned["publication"],
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    );
+    assert_eq!(planned["publication"]["tracks"][0]["tags"][0], "ambient");
+    assert_eq!(planned["publication"]["tracks"][1]["tags"][0], "drone");
+
+    // A failure is one error event and a failing exit status, before any network use.
+    let e = events(p, &["publish", "staged", "--public", "wrong-digest"], false);
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0]["event"], "error");
+    assert!(e[0]["message"].as_str().unwrap().contains("digest"));
 }

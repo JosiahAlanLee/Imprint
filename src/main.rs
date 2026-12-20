@@ -4,18 +4,29 @@ mod publish;
 use anyhow::{bail, ensure, Context, Result};
 use imprint_diagnostics::{inspect, Fingerprint};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     env,
     fs::{self, File},
     io::Write,
     path::{Component, Path},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 const HELP: &str =
-    "imprint import ALBUM | verify ALBUM | export ALBUM NEW_SITE | audit SITE | inspect FILE | check-blob FILE PDS_HOST DID | plan ALBUM DID NEW_PLAN | publish PLAN --public SHA256 | verify-published PLAN HTTPS_PDS_URL | indexed PLAN";
+    "imprint [--json] import ALBUM [--meta FILE] | verify ALBUM | export ALBUM NEW_SITE | audit SITE | inspect FILE | check-blob FILE PDS_HOST DID | plan ALBUM DID NEW_PLAN | publish PLAN --public SHA256 | verify-published PLAN HTTPS_PDS_URL | indexed PLAN";
 const MANIFEST: &str = "imprint.json";
+static JSON: AtomicBool = AtomicBool::new(false);
+/// Report one step: the sentence for a person, or with --json the event for a
+/// program. An empty sentence is a step only a program is told about.
+fn say(human: &str, event: Value) {
+    if JSON.load(Ordering::Relaxed) {
+        println!("{event}");
+    } else if !human.is_empty() {
+        println!("{human}");
+    }
+}
 #[derive(Serialize, Deserialize)]
 struct Release {
     version: u32,
@@ -40,6 +51,65 @@ struct Track {
     tags: Vec<String>,
     seconds: f64,
     master: Fingerprint,
+}
+/// Text another program supplies at import, laid over what the files say.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Meta {
+    title: Option<String>,
+    artist: Option<String>,
+    catalogue_number: Option<String>,
+    notes: Option<String>,
+    cover: Option<String>,
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    tracks: Vec<TrackMeta>,
+}
+/// One entry per track, in the order import lists them.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrackMeta {
+    title: Option<String>,
+    artist: Option<String>,
+    description: Option<String>,
+    tags: Option<Vec<String>>,
+}
+fn overlay(release: &mut Release, meta: Meta) -> Result<()> {
+    ensure!(
+        meta.tracks.len() <= release.tracks.len(),
+        "metadata describes {} tracks, the folder has {}",
+        meta.tracks.len(),
+        release.tracks.len()
+    );
+    for (field, value) in [
+        (&mut release.title, meta.title),
+        (&mut release.artist, meta.artist),
+        (&mut release.catalogue_number, meta.catalogue_number),
+        (&mut release.notes, meta.notes),
+        (&mut release.cover, meta.cover),
+    ] {
+        if let Some(v) = value {
+            *field = v;
+        }
+    }
+    if let Some(v) = meta.tags {
+        release.tags = v;
+    }
+    for (t, m) in release.tracks.iter_mut().zip(meta.tracks) {
+        for (field, value) in [
+            (&mut t.title, m.title),
+            (&mut t.artist, m.artist),
+            (&mut t.description, m.description),
+        ] {
+            if let Some(v) = value {
+                *field = v;
+            }
+        }
+        if let Some(v) = m.tags {
+            t.tags = v;
+        }
+    }
+    Ok(())
 }
 #[derive(Serialize, Deserialize)]
 struct Asset {
@@ -101,9 +171,16 @@ fn tag(tags: &Value, key: &str) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
         .map(String::from)
 }
-fn import(dir: &Path) -> Result<()> {
+fn import(dir: &Path, meta: Option<&Path>) -> Result<()> {
     let dest = dir.join(MANIFEST);
     ensure!(!dest.try_exists()?, "manifest exists, preserving edits");
+    // Hashing masters takes a while. Reject a mistyped metadata file first.
+    let meta: Option<Meta> = meta
+        .map(|p| {
+            serde_json::from_reader(File::open(p)?)
+                .with_context(|| format!("metadata file {}", p.display()))
+        })
+        .transpose()?;
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -165,14 +242,17 @@ fn import(dir: &Path) -> Result<()> {
             master,
         });
     }
+    if let Some(meta) = meta {
+        overlay(&mut release, meta)?;
+    }
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer_pretty(&mut temp, &release)?;
     temp.flush()?;
     temp.persist_noclobber(&dest)?;
-    println!(
-        "Imported {} tracks into {}",
-        release.tracks.len(),
-        dest.display()
+    let (tracks, manifest) = (release.tracks.len(), dest.display().to_string());
+    say(
+        &format!("Imported {tracks} tracks into {manifest}"),
+        json!({"event":"imported","tracks":tracks,"manifest":manifest}),
     );
     Ok(())
 }
@@ -270,6 +350,10 @@ fn export(dir: &Path, dest: &Path) -> Result<Release> {
         );
         t.master.verify(local(dir, &t.file)?)?;
         assets.push(asset(site, file.clone())?);
+        say(
+            "",
+            json!({"event":"encoded","track":num,"of":release.tracks.len()}),
+        );
         let secs = seconds.round() as u64;
         page.push_str(&format!("<article><strong>{num:02} &nbsp; {}</strong><span>{}:{:02}</span><div>{}</div>{}<audio controls preload=none src=\"{file}\"></audio><a href=\"{file}\" download>MP3 ↓</a></article>",escape(&t.title),secs/60,secs%60,escape(&t.artist),if t.description.is_empty(){String::new()}else{format!("<p>{}</p>",escape(&t.description))}));
     }
@@ -287,7 +371,10 @@ fn export(dir: &Path, dest: &Path) -> Result<Release> {
     )?;
     audit(site)?;
     fs::rename(site, dest)?;
-    println!("Built site with {} tracks", release.tracks.len());
+    say(
+        &format!("Built site with {} tracks", release.tracks.len()),
+        json!({"event":"exported","tracks":release.tracks.len()}),
+    );
     Ok(release)
 }
 
@@ -314,13 +401,28 @@ fn audit(site: &Path) -> Result<()> {
             .verify(local(site, &a.file)?)
             .with_context(|| format!("changed asset {}", a.file))?;
     }
-    println!("Verified {} site files", assets.len());
+    say(
+        &format!("Verified {} site files", assets.len()),
+        json!({"event":"audited","files":assets.len()}),
+    );
     Ok(())
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
-    match args.as_slice() {
+    let mut args: Vec<_> = env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--json") {
+        args.remove(0);
+        JSON.store(true, Ordering::Relaxed);
+    }
+    let result = command(&args).await;
+    if let (true, Err(e)) = (JSON.load(Ordering::Relaxed), &result) {
+        println!("{}", json!({"event":"error","message":format!("{e:#}")}));
+        std::process::exit(1);
+    }
+    result
+}
+async fn command(args: &[String]) -> Result<()> {
+    match args {
         [cmd, dir, did, dest] if cmd == "plan" => {
             publish::plan(Path::new(dir), did, Path::new(dest))?
         }
@@ -331,12 +433,21 @@ async fn main() -> Result<()> {
             publish::verify(Path::new(dir), endpoint).await?
         }
         [cmd, dir] if cmd == "indexed" => publish::indexed(Path::new(dir)).await?,
+        [cmd, dir, flag, meta] if cmd == "import" && flag == "--meta" => {
+            import(Path::new(dir), Some(Path::new(meta)))?
+        }
         [cmd] if cmd == "--help" || cmd == "-h" => println!("{HELP}"),
         [cmd, path] => {
             let p = Path::new(path);
             match cmd.as_str() {
-                "import" => import(p)?,
-                "verify" => println!("Verified {} masters", verified(p)?.tracks.len()),
+                "import" => import(p, None)?,
+                "verify" => {
+                    let tracks = verified(p)?.tracks.len();
+                    say(
+                        &format!("Verified {tracks} masters"),
+                        json!({"event":"verified","tracks":tracks}),
+                    )
+                }
                 "audit" => audit(p)?,
                 "inspect" => println!(
                     "{}",

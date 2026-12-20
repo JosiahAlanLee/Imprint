@@ -8,7 +8,6 @@ use jacquard::{
     oauth::{client::OAuthClient, scopes::Scopes, types::AuthorizeOptions},
     xrpc::XrpcClient,
 };
-use serde_json::json;
 use std::{collections::HashSet, io::Read, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -268,7 +267,15 @@ pub fn plan(dir: &Path, did: &str, dest: &Path) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(&p)?;
     fs::write(tmp.path().join(PLAN), &bytes)?;
     fs::rename(tmp.path(), dest)?;
-    println!("{}\nPublic MP3 release preview only. Review {}/site and save this plan for retries.\nPlan SHA-256: {}",String::from_utf8(bytes.clone())?,dest.display(),inspect(&bytes[..])?.sha256);
+    let sha256 = inspect(&bytes[..])?.sha256;
+    say(
+        &format!(
+            "{}\nPublic MP3 release preview only. Review {}/site and save this plan for retries.\nPlan SHA-256: {sha256}",
+            String::from_utf8(bytes.clone())?,
+            dest.display()
+        ),
+        json!({"event":"planned","plan":dest.display().to_string(),"sha256":sha256,"publication":serde_json::to_value(&p)?}),
+    );
     Ok(())
 }
 
@@ -315,6 +322,7 @@ pub async fn publish(dir: &Path, hash: &str) -> Result<()> {
     if let Some(c) = &plan.cover {
         c.image.verify(local(&site, &c.file)?)?;
     }
+    say("", json!({"event":"authorizing","did":plan.did}));
     let opts = AuthorizeOptions {
         scopes: Scopes::new(plan.scope().into())?,
         ..Default::default()
@@ -429,6 +437,10 @@ impl<W: Writer> Job<'_, W> {
                 self.cover_sent = true;
             }
             if let Some((i, t)) = audio {
+                say(
+                    "",
+                    json!({"event":"uploading","track":i + 1,"of":plan.tracks.len(),"bytes":t.audio.bytes}),
+                );
                 let data = staged(self.site, &audio_name(i), &t.audio)?;
                 ensure!(
                     writer.upload(data, "audio/mpeg").await? == value["audioBlob"],
@@ -456,7 +468,10 @@ impl<W: Writer> Job<'_, W> {
         if let Some((_, t)) = audio {
             reader.verify_blob(&plan.did, &t.audio).await?;
         }
-        println!("Verified {uri} {cid}");
+        say(
+            &format!("Verified {uri} {cid}"),
+            json!({"event":"record","uri":uri,"cid":cid}),
+        );
         Ok(json!({"subject":{"uri":uri,"cid":cid}}))
     }
 }
@@ -485,6 +500,7 @@ async fn run<W: Writer>(p: &Plan, site: &Path, reader: &Reader, writer: Option<&
             .await
             .context("cover")?;
     }
+    say("", json!({"event":"complete","album":p.uri(LIST, &p.key)}));
     Ok(())
 }
 pub async fn verify(dir: &Path, endpoint: &str) -> Result<()> {
@@ -526,9 +542,12 @@ pub async fn indexed(dir: &Path) -> Result<()> {
             && response.json::<Value>().await.is_ok_and(|v| {
                 v.is_object() && v.get("error").is_none() && v["record"]["uri"] == uri
             });
-        println!(
-            "{uri} {status} {}",
-            if visible { "visible" } else { "unconfirmed" }
+        say(
+            &format!(
+                "{uri} {status} {}",
+                if visible { "visible" } else { "unconfirmed" }
+            ),
+            json!({"event":"indexed","uri":uri,"status":status.as_u16(),"visible":visible}),
         );
         if !visible {
             missing += 1;
