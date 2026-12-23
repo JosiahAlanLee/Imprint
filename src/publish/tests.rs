@@ -344,3 +344,19 @@ async fn cover_is_uploaded_once_and_read_back() -> Result<()> {
     task.join().unwrap();
     Ok(())
 }
+
+#[test]
+fn oauth_session_store_is_plan_local() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let _store = oauth_store(tmp.path())?;
+    let path = tmp.path().join(SESSION);
+    assert!(path.is_file());
+    assert_eq!(fs::read_to_string(&path)?, "{}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    Ok(())
+}
