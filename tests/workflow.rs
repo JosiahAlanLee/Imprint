@@ -151,7 +151,12 @@ fn export_cache_key_changes_with_metadata_and_supports_custom_root() {
         true,
     );
     assert_eq!(cache_status(&second), "miss");
-    assert_eq!(fs::read_dir(dir.join("shared-cache/exports")).unwrap().count(), 2);
+    assert_eq!(
+        fs::read_dir(dir.join("shared-cache/exports"))
+            .unwrap()
+            .count(),
+        2
+    );
     let html = fs::read_to_string(dir.join("site-two/index.html")).unwrap();
     assert!(html.contains("A different title"));
 }

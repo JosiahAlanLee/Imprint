@@ -532,9 +532,7 @@ fn validate_cached_entry(entry: &Path, key: &str) -> Result<()> {
         metadata.format == 1 && metadata.key == key,
         "cache key or format mismatch"
     );
-    metadata
-        .checksums
-        .verify(local(entry, "checksums.json")?)?;
+    metadata.checksums.verify(local(entry, "checksums.json")?)?;
     site_assets(entry)?;
     Ok(())
 }
@@ -649,11 +647,7 @@ async fn command(args: &[String]) -> Result<()> {
             export_with_cache(Path::new(dir), Path::new(dest), None)?;
         }
         [cmd, dir, dest, flag, cache] if cmd == "export" && flag == "--cache" => {
-            export_with_cache(
-                Path::new(dir),
-                Path::new(dest),
-                Some(Path::new(cache)),
-            )?;
+            export_with_cache(Path::new(dir), Path::new(dest), Some(Path::new(cache)))?;
         }
         [cmd, dir, dest] if cmd == "export" => {
             export(Path::new(dir), Path::new(dest))?;
