@@ -28,6 +28,14 @@ fn events(dir: &Path, args: &[&str], ok: bool) -> Vec<Value> {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
 }
+fn cache_status(events: &[Value]) -> &str {
+    events
+        .iter()
+        .find(|event| event["event"] == "exported")
+        .and_then(|event| event["cache"].as_str())
+        .unwrap()
+}
+
 fn album() -> tempfile::TempDir {
     let dir = masters();
     run(dir.path(), &["import", "masters"], true);
@@ -94,7 +102,7 @@ fn export_cache_is_validated_and_can_be_bypassed() {
     let tmp = album();
     let dir = tmp.path();
     let first = events(dir, &["export", "masters", "site-one"], true);
-    assert_eq!(first.iter().find(|e| e["event"] == "exported").unwrap()["cache"], "miss");
+    assert_eq!(cache_status(&first), "miss");
     let exports = dir.join("masters/.imprint-cache/exports");
     let entries: Vec<_> = fs::read_dir(&exports).unwrap().collect();
     assert_eq!(entries.len(), 1);
@@ -102,29 +110,34 @@ fn export_cache_is_validated_and_can_be_bypassed() {
     assert!(entry.join("cache.json").is_file());
 
     let second = events(dir, &["export", "masters", "site-two"], true);
-    assert_eq!(second.iter().find(|e| e["event"] == "exported").unwrap()["cache"], "hit");
+    assert_eq!(cache_status(&second), "hit");
     for file in ["01.mp3", "02.mp3", "index.html", "checksums.json"] {
-        assert_eq!(fs::read(dir.join("site-one").join(file)).unwrap(),
-                   fs::read(dir.join("site-two").join(file)).unwrap());
+        let first_file = fs::read(dir.join("site-one").join(file)).unwrap();
+        let second_file = fs::read(dir.join("site-two").join(file)).unwrap();
+        assert_eq!(first_file, second_file);
     }
 
     // Changed cached bytes are discarded, not copied into the new site.
     fs::write(entry.join("01.mp3"), "corrupt").unwrap();
     let third = events(dir, &["export", "masters", "site-three"], true);
     assert!(third.iter().any(|e| e["event"] == "cache-invalid"));
-    assert_eq!(third.iter().find(|e| e["event"] == "exported").unwrap()["cache"], "miss");
+    assert_eq!(cache_status(&third), "miss");
     run(dir, &["audit", "site-three"], true);
 
     let bypass = events(dir, &["export", "masters", "site-four", "--no-cache"], true);
-    assert_eq!(bypass.iter().find(|e| e["event"] == "exported").unwrap()["cache"], "bypass");
+    assert_eq!(cache_status(&bypass), "bypass");
 }
 
 #[test]
 fn export_cache_key_changes_with_metadata_and_supports_custom_root() {
     let tmp = album();
     let dir = tmp.path();
-    let first = events(dir, &["export", "masters", "site-one", "--cache", "shared-cache"], true);
-    assert_eq!(first.iter().find(|e| e["event"] == "exported").unwrap()["cache"], "miss");
+    let first = events(
+        dir,
+        &["export", "masters", "site-one", "--cache", "shared-cache"],
+        true,
+    );
+    assert_eq!(cache_status(&first), "miss");
     assert!(dir.join("shared-cache/exports").is_dir());
     assert!(!dir.join("masters/.imprint-cache").exists());
 
@@ -132,11 +145,15 @@ fn export_cache_key_changes_with_metadata_and_supports_custom_root() {
     let mut data: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     data["title"] = "A different title".into();
     fs::write(manifest, serde_json::to_vec(&data).unwrap()).unwrap();
-    let second = events(dir, &["export", "masters", "site-two", "--cache", "shared-cache"], true);
-    assert_eq!(second.iter().find(|e| e["event"] == "exported").unwrap()["cache"], "miss");
+    let second = events(
+        dir,
+        &["export", "masters", "site-two", "--cache", "shared-cache"],
+        true,
+    );
+    assert_eq!(cache_status(&second), "miss");
     assert_eq!(fs::read_dir(dir.join("shared-cache/exports")).unwrap().count(), 2);
-    assert!(fs::read_to_string(dir.join("site-two/index.html")).unwrap()
-        .contains("A different title"));
+    let html = fs::read_to_string(dir.join("site-two/index.html")).unwrap();
+    assert!(html.contains("A different title"));
 }
 
 #[test]
