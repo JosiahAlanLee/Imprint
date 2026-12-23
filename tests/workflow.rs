@@ -90,6 +90,56 @@ fn release_workflow() {
     assert!(!p.join("other").exists());
 }
 #[test]
+fn export_cache_is_validated_and_can_be_bypassed() {
+    let tmp = album();
+    let dir = tmp.path();
+    let first = events(dir, &["export", "masters", "site-one"], true);
+    assert_eq!(first.iter().find(|e| e["event"] == "exported").unwrap()["cache"], "miss");
+    let exports = dir.join("masters/.imprint-cache/exports");
+    let entries: Vec<_> = fs::read_dir(&exports).unwrap().collect();
+    assert_eq!(entries.len(), 1);
+    let entry = entries[0].as_ref().unwrap().path();
+    assert!(entry.join("cache.json").is_file());
+
+    let second = events(dir, &["export", "masters", "site-two"], true);
+    assert_eq!(second.iter().find(|e| e["event"] == "exported").unwrap()["cache"], "hit");
+    for file in ["01.mp3", "02.mp3", "index.html", "checksums.json"] {
+        assert_eq!(fs::read(dir.join("site-one").join(file)).unwrap(),
+                   fs::read(dir.join("site-two").join(file)).unwrap());
+    }
+
+    // Changed cached bytes are discarded, not copied into the new site.
+    fs::write(entry.join("01.mp3"), "corrupt").unwrap();
+    let third = events(dir, &["export", "masters", "site-three"], true);
+    assert!(third.iter().any(|e| e["event"] == "cache-invalid"));
+    assert_eq!(third.iter().find(|e| e["event"] == "exported").unwrap()["cache"], "miss");
+    run(dir, &["audit", "site-three"], true);
+
+    let bypass = events(dir, &["export", "masters", "site-four", "--no-cache"], true);
+    assert_eq!(bypass.iter().find(|e| e["event"] == "exported").unwrap()["cache"], "bypass");
+}
+
+#[test]
+fn export_cache_key_changes_with_metadata_and_supports_custom_root() {
+    let tmp = album();
+    let dir = tmp.path();
+    let first = events(dir, &["export", "masters", "site-one", "--cache", "shared-cache"], true);
+    assert_eq!(first.iter().find(|e| e["event"] == "exported").unwrap()["cache"], "miss");
+    assert!(dir.join("shared-cache/exports").is_dir());
+    assert!(!dir.join("masters/.imprint-cache").exists());
+
+    let manifest = dir.join("masters/imprint.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    data["title"] = "A different title".into();
+    fs::write(manifest, serde_json::to_vec(&data).unwrap()).unwrap();
+    let second = events(dir, &["export", "masters", "site-two", "--cache", "shared-cache"], true);
+    assert_eq!(second.iter().find(|e| e["event"] == "exported").unwrap()["cache"], "miss");
+    assert_eq!(fs::read_dir(dir.join("shared-cache/exports")).unwrap().count(), 2);
+    assert!(fs::read_to_string(dir.join("site-two/index.html")).unwrap()
+        .contains("A different title"));
+}
+
+#[test]
 fn reject_parent_paths() {
     let tmp = album();
     let p = tmp.path();
