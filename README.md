@@ -182,10 +182,13 @@ imprint publish ./release-01 --public "$PLAN_SHA256"
 ```
 
 The CLI verifies every staged file before opening browser OAuth on the same
-machine. Jacquard uses a temporary loopback port and holds tokens in memory.
-Your provider must support localhost clients and the requested create-only
-permissions for fm.plyr.track and fm.plyr.list plus audio/mpeg uploads. A plan
-with a cover also asks to upload that one image type.
+machine. Jacquard uses a temporary loopback port and saves the session in
+`oauth-session.json` beside the plan so retrying the same plan can resume it
+without another browser login. This file contains plaintext OAuth tokens;
+keep it private, do not deploy or commit it, and delete it to force a fresh
+login. Your provider must support localhost clients and the requested
+create-only permissions for fm.plyr.track and fm.plyr.list plus audio/mpeg
+uploads. A plan with a cover also asks to upload that one image type.
 The authenticated DID must match the plan. No master files are requested.
 Plan for one MP3 or the cover, and HTTP buffering, in RAM. Each MP3 must fit 100 MiB and
 your PDS may impose a smaller limit. Albums support up to 500 tracks.

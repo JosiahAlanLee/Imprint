@@ -1,14 +1,22 @@
 use super::*;
 use jacquard::{
     api::com_atproto::repo::{create_record::CreateRecord, upload_blob::UploadBlob},
-    common::types::{
-        did::Did,
-        tid::{Ticker, Tid},
+    client::FileAuthStore,
+    common::{
+        session::SessionHint,
+        types::{
+            did::Did,
+            tid::{Ticker, Tid},
+        },
     },
     oauth::{client::OAuthClient, scopes::Scopes, types::AuthorizeOptions},
     xrpc::XrpcClient,
 };
-use std::{collections::HashSet, io::Read, time::Duration};
+use std::{
+    collections::HashSet,
+    io::{Read, Write},
+    time::Duration,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 const TRACK: &str = "fm.plyr.track";
@@ -16,6 +24,7 @@ const LIST: &str = "fm.plyr.list";
 const SCOPE: &str =
     "atproto repo:fm.plyr.track?action=create repo:fm.plyr.list?action=create blob:audio/mpeg";
 const PLAN: &str = "publication.json";
+const SESSION: &str = "oauth-session.json";
 const LIMIT: u64 = 104857600;
 
 #[derive(Serialize, Deserialize)]
@@ -305,6 +314,32 @@ impl<C: XrpcClient + Sync> Writer for Oauth<C> {
     }
 }
 
+fn oauth_store(dir: &Path) -> Result<FileAuthStore> {
+    let path = dir.join(SESSION);
+    if path.try_exists()? {
+        ensure!(
+            path.symlink_metadata()?.is_file(),
+            "expected regular file {SESSION}"
+        );
+    } else {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        file.write_all(b"{}")?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    FileAuthStore::try_new(path).context("failed to initialize OAuth session store")
+}
+
 pub async fn publish(dir: &Path, hash: &str) -> Result<()> {
     let bytes = fs::read(dir.join(PLAN))?;
     ensure!(
@@ -327,9 +362,11 @@ pub async fn publish(dir: &Path, hash: &str) -> Result<()> {
         scopes: Scopes::new(plan.scope().into())?,
         ..Default::default()
     };
-    let session = OAuthClient::with_memory_store()
-        .login_with_local_server(
-            &plan.did,
+    let store = oauth_store(dir)?;
+    let hint = SessionHint::from_input(plan.did.as_str());
+    let session = OAuthClient::with_default_config(store)
+        .resume_or_login_with_local_server(
+            &hint,
             opts,
             jacquard::oauth::loopback::LoopbackConfig {
                 port: jacquard::oauth::loopback::LoopbackPort::Ephemeral,
@@ -337,7 +374,8 @@ pub async fn publish(dir: &Path, hash: &str) -> Result<()> {
             },
         )
         .await
-        .context("browser OAuth failed")?;
+        .context("OAuth session resume or browser login failed")?
+        .context("no OAuth session available")?;
     let (did, _) = session.session_info().await;
     ensure!(did.as_str() == plan.did, "account differs from preview");
     let endpoint = session.endpoint().await.to_string();
