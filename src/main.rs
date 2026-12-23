@@ -16,7 +16,7 @@ use std::{
 };
 
 const HELP: &str =
-    "imprint [--json] import ALBUM [--meta FILE] | verify ALBUM | export ALBUM NEW_SITE | audit SITE | inspect FILE | check-blob FILE PDS_HOST DID | plan ALBUM DID NEW_PLAN | publish PLAN --public SHA256 | verify-published PLAN HTTPS_PDS_URL | indexed PLAN";
+    "imprint [--json] import ALBUM [--meta FILE] | verify ALBUM | export ALBUM NEW_SITE [--no-cache | --cache DIR] | audit SITE | inspect FILE | check-blob FILE PDS_HOST DID | plan ALBUM DID NEW_PLAN | publish PLAN --public SHA256 | verify-published PLAN HTTPS_PDS_URL | indexed PLAN";
 const MANIFEST: &str = "imprint.json";
 static JSON: AtomicBool = AtomicBool::new(false);
 /// Report one step: the sentence for a person, or with --json the event for a
@@ -149,6 +149,14 @@ fn overlay(release: &mut Release, meta: Meta) -> Result<()> {
 struct Asset {
     file: String,
     fingerprint: Fingerprint,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheEntry {
+    format: u32,
+    key: String,
+    checksums: Fingerprint,
 }
 
 fn local(dir: &Path, name: &str) -> Result<File> {
@@ -316,15 +324,61 @@ fn asset(dir: &Path, file: String) -> Result<Asset> {
         file,
     })
 }
+fn tool_version(program: &str) -> Result<String> {
+    let out = Command::new(program)
+        .arg("-version")
+        .output()
+        .with_context(|| format!("launch {program}"))?;
+    ensure!(out.status.success(), "{program} -version failed");
+    let version = String::from_utf8(out.stdout)?;
+    version
+        .lines()
+        .next()
+        .map(String::from)
+        .context("empty encoder version")
+}
+
+fn export_cache_key(dir: &Path, release: &Release) -> Result<String> {
+    // Bump the domain version whenever export semantics change. Source master
+    // fingerprints, all display metadata, cover bytes and tool versions bind
+    // the key; a cache hit never bypasses verified().
+    let mut material = b"imprint-export-cache-v1\0".to_vec();
+    material.extend(serde_json::to_vec(release)?);
+    material.extend(include_str!("header.html").as_bytes());
+    material.extend(tool_version("ffmpeg")?.as_bytes());
+    material.extend(tool_version("ffprobe")?.as_bytes());
+    if !release.cover.is_empty() {
+        material.extend(serde_json::to_vec(&inspect(local(dir, &release.cover)?)?)?);
+    }
+    Ok(inspect(&material[..])?.sha256)
+}
+
 fn export(dir: &Path, dest: &Path) -> Result<Release> {
+    export_with_cache(dir, dest, Some(&dir.join(".imprint-cache")))
+}
+
+fn export_with_cache(dir: &Path, dest: &Path, cache: Option<&Path>) -> Result<Release> {
     ensure!(!dest.try_exists()?, "choose a new site directory");
     let release = verified(dir)?;
+    let cache_key = cache
+        .map(|root| export_cache_key(dir, &release).map(|key| (root, key)))
+        .transpose()?;
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let temp = tempfile::tempdir_in(parent)?;
     let site = temp.path();
+    if let Some((root, key)) = &cache_key {
+        if restore_cached_site(root, key, site)? {
+            fs::rename(site, dest)?;
+            say(
+                &format!("Reused cached site with {} tracks", release.tracks.len()),
+                json!({"event":"exported","tracks":release.tracks.len(),"cache":"hit"}),
+            );
+            return Ok(release);
+        }
+    }
     let mut assets = vec![];
     let mut page = include_str!("header.html").replace("{{title}}", &escape(&release.title));
     let cover = if release.cover.is_empty() {
@@ -404,15 +458,25 @@ fn export(dir: &Path, dest: &Path) -> Result<Release> {
         serde_json::to_vec_pretty(&assets)?,
     )?;
     audit(site)?;
+    let cache_status = if let Some((root, key)) = &cache_key {
+        store_cached_site(root, key, site)?;
+        "miss"
+    } else {
+        "bypass"
+    };
     fs::rename(site, dest)?;
     say(
         &format!("Built site with {} tracks", release.tracks.len()),
-        json!({"event":"exported","tracks":release.tracks.len()}),
+        json!({"event":"exported","tracks":release.tracks.len(),"cache":cache_status}),
     );
     Ok(release)
 }
 
-fn audit(site: &Path) -> Result<()> {
+fn site_assets(site: &Path) -> Result<Vec<Asset>> {
+    ensure!(
+        site.symlink_metadata()?.is_dir(),
+        "expected a real site directory"
+    );
     let assets: Vec<Asset> = serde_json::from_reader(local(site, "checksums.json")?)?;
     ensure!(assets.len() >= 2, "incomplete checksums");
     // Numbered MP3s, then an optional cover, then the page.
@@ -435,12 +499,103 @@ fn audit(site: &Path) -> Result<()> {
             .verify(local(site, &a.file)?)
             .with_context(|| format!("changed asset {}", a.file))?;
     }
+    Ok(assets)
+}
+
+fn audit(site: &Path) -> Result<()> {
+    let assets = site_assets(site)?;
     say(
         &format!("Verified {} site files", assets.len()),
         json!({"event":"audited","files":assets.len()}),
     );
     Ok(())
 }
+
+fn copy_local(source: &Path, destination: &Path, name: &str) -> Result<()> {
+    let _input = local(source, name)?;
+    fs::copy(source.join(name), destination.join(name))?;
+    Ok(())
+}
+
+fn copy_site(source: &Path, destination: &Path) -> Result<()> {
+    // Copy only declared assets, never extra files that happen to be in a
+    // cache entry. Both source and destination are fingerprint-checked.
+    let assets = site_assets(source)?;
+    for asset in &assets {
+        copy_local(source, destination, &asset.file)?;
+    }
+    copy_local(source, destination, "checksums.json")?;
+    site_assets(destination)?;
+    Ok(())
+}
+
+fn validate_cached_entry(entry: &Path, key: &str) -> Result<()> {
+    let metadata: CacheEntry = serde_json::from_reader(local(entry, "cache.json")?)?;
+    ensure!(
+        metadata.format == 1 && metadata.key == key,
+        "cache key or format mismatch"
+    );
+    metadata.checksums.verify(local(entry, "checksums.json")?)?;
+    site_assets(entry)?;
+    Ok(())
+}
+
+fn remove_cache_entry(entry: &Path) -> Result<()> {
+    if fs::symlink_metadata(entry)?.is_dir() {
+        fs::remove_dir_all(entry)?;
+    } else {
+        fs::remove_file(entry)?;
+    }
+    Ok(())
+}
+
+fn restore_cached_site(root: &Path, key: &str, destination: &Path) -> Result<bool> {
+    let entry = root.join("exports").join(key);
+    match fs::symlink_metadata(&entry) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    if let Err(error) = validate_cached_entry(&entry, key) {
+        // A cache is disposable. Never reuse a partial or changed entry, and
+        // do not let its partial copy contaminate the fresh staging site.
+        remove_cache_entry(&entry)?;
+        say(
+            "Ignored invalid export cache; rebuilding",
+            json!({"event":"cache-invalid","message":format!("{error:#}")}),
+        );
+        return Ok(false);
+    }
+    copy_site(&entry, destination)?;
+    Ok(true)
+}
+
+fn store_cached_site(root: &Path, key: &str, site: &Path) -> Result<()> {
+    let exports = root.join("exports");
+    fs::create_dir_all(&exports)?;
+    let temp = tempfile::tempdir_in(&exports)?;
+    let staged = temp.path().join("entry");
+    fs::create_dir(&staged)?;
+    copy_site(site, &staged)?;
+    let metadata = CacheEntry {
+        format: 1,
+        key: key.to_string(),
+        checksums: inspect(local(&staged, "checksums.json")?)?,
+    };
+    fs::write(
+        staged.join("cache.json"),
+        serde_json::to_vec_pretty(&metadata)?,
+    )?;
+    let entry = exports.join(key);
+    match fs::rename(&staged, &entry) {
+        Ok(()) => {}
+        // Another exporter may have populated the same content key first.
+        Err(_) if entry.is_dir() => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args: Vec<_> = env::args().skip(1).collect();
@@ -491,6 +646,12 @@ async fn command(args: &[String]) -> Result<()> {
             }
         }
         [cmd, file, host, did] if cmd == "check-blob" => blob::check(file, host, did)?,
+        [cmd, dir, dest, flag] if cmd == "export" && flag == "--no-cache" => {
+            export_with_cache(Path::new(dir), Path::new(dest), None)?;
+        }
+        [cmd, dir, dest, flag, cache] if cmd == "export" && flag == "--cache" => {
+            export_with_cache(Path::new(dir), Path::new(dest), Some(Path::new(cache)))?;
+        }
         [cmd, dir, dest] if cmd == "export" => {
             export(Path::new(dir), Path::new(dest))?;
         }

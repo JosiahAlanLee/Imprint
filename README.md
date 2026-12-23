@@ -39,6 +39,23 @@ Export stages a fresh directory under the destination parent. Use a new
 destination each time. Keep a trusted copy of checksums.json. Audit checks
 listed files against it, without authenticating the list or detecting extra files.
 
+Exports are cached by default in `ALBUM/.imprint-cache/exports/SHA-256`. The key
+binds the verified master fingerprints, all release metadata, cover bytes, the
+HTML template, cache format, and FFmpeg/ffprobe versions. A hit still verifies
+every master, then checks the entry key, checksums file, and every listed output
+before copying only declared assets. Invalid or partial entries are discarded
+and rebuilt. The cache is a local convenience, not a security boundary; keep it
+private and do not deploy it. Bump the cache format when changing export
+semantics. Use a different location or disable both reads and writes when needed:
+
+```sh
+imprint export ./masters ./site-v2 --cache ./shared-cache
+imprint export ./masters ./site-v3 --no-cache
+```
+
+The `exported` JSON event reports `cache` as `miss`, `hit`, or `bypass`; an
+invalid entry also emits `cache-invalid` before the rebuild.
+
 ## Cover art, tags and descriptions
 
 All three are optional fields in imprint.json.
@@ -125,7 +142,8 @@ imprint --json plan ./masters did:plc:abcdefghijklmnopqrstuvwx ./release-01
 | verified | verify | tracks |
 | encoded | export, plan | track, of |
 | audited | audit, export, plan | files |
-| exported | export, plan | tracks |
+| exported | export, plan | tracks, cache (`miss`, `hit`, or `bypass`) |
+| cache-invalid | export, plan | message |
 | planned | plan | plan, sha256, publication |
 | authorizing | publish | did |
 | uploading | publish | track, of, bytes |
