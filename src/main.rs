@@ -511,17 +511,20 @@ fn audit(site: &Path) -> Result<()> {
     Ok(())
 }
 
+fn copy_local(source: &Path, destination: &Path, name: &str) -> Result<()> {
+    let _input = local(source, name)?;
+    fs::copy(source.join(name), destination.join(name))?;
+    Ok(())
+}
+
 fn copy_site(source: &Path, destination: &Path) -> Result<()> {
     // Copy only declared assets, never extra files that happen to be in a
     // cache entry. Both source and destination are fingerprint-checked.
     let assets = site_assets(source)?;
     for asset in &assets {
-        fs::copy(local(source, &asset.file)?, destination.join(&asset.file))?;
+        copy_local(source, destination, &asset.file)?;
     }
-    fs::copy(
-        local(source, "checksums.json")?,
-        destination.join("checksums.json"),
-    )?;
+    copy_local(source, destination, "checksums.json")?;
     site_assets(destination)?;
     Ok(())
 }
