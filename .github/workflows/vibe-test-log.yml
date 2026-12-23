@@ -1,0 +1,30 @@
+name: Temporary test diagnostics
+on:
+  push:
+    branches: [feat/validated-export-cache]
+    paths: [.github/workflows/vibe-test-log.yml]
+permissions:
+  contents: write
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/validated-export-cache
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Capture test output
+        run: |
+          set +e
+          cargo test --workspace --locked > vibe-test-output.log 2>&1
+          status=$?
+          set -e
+          git config user.name "JosiahAlanLee"
+          git config user.email "45522907+JosiahAlanLee@users.noreply.github.com"
+          git add vibe-test-output.log
+          git commit -m "Capture temporary test diagnostics"
+          git push origin HEAD:feat/validated-export-cache
+          exit $status
