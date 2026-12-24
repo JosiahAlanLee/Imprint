@@ -6,13 +6,17 @@ use imprint_diagnostics::{inspect, Fingerprint};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     env,
     fs::{self, File},
     io::Write,
     path::{Component, Path},
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
 };
 
 const HELP: &str =
@@ -324,6 +328,107 @@ fn asset(dir: &Path, file: String) -> Result<Asset> {
         file,
     })
 }
+struct Encoded {
+    asset: Asset,
+    seconds: f64,
+}
+
+fn encode_track(dir: &Path, site: &Path, index: usize, t: &Track) -> Result<Encoded> {
+    let file = format!("{:02}.mp3", index + 1);
+    let output = site.join(&file);
+    let status = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+        ])
+        .arg(dir.join(&t.file).canonicalize()?)
+        .args([
+            "-map",
+            "0:a:0",
+            "-map_metadata",
+            "-1",
+            "-map_metadata:s:a",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-ac",
+            "2",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "320k",
+        ])
+        .arg(site.canonicalize()?.join(&file))
+        .status()?;
+    ensure!(status.success(), "encoding failed for {}", t.file);
+    let (seconds, _) = probe(&output)?;
+    ensure!(
+        (seconds - t.seconds).abs() < 1.0,
+        "duration mismatch for {}",
+        t.file
+    );
+    t.master.verify(local(dir, &t.file)?)?;
+    Ok(Encoded {
+        asset: asset(site, file)?,
+        seconds,
+    })
+}
+
+/// Encode every track, one ffmpeg per core, and hand the results to `done` in
+/// track order. libmp3lame is single-threaded, so an album encoded one track
+/// at a time leaves the rest of the machine idle. After a failure no new track
+/// starts, and the error reported is that of the earliest failed track.
+fn encode_tracks(
+    dir: &Path,
+    site: &Path,
+    tracks: &[Track],
+    mut done: impl FnMut(usize, Encoded),
+) -> Result<()> {
+    let workers = thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(tracks.len());
+    let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let (send, results) = mpsc::channel();
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            let (send, next, stop) = (send.clone(), &next, &stop);
+            scope.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(t) = tracks.get(i) else { break };
+                    let result = encode_track(dir, site, i, t);
+                    if result.is_err() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    if send.send((i, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(send);
+        // Tracks finish in any order. Hold early ones until their turn.
+        let mut waiting = BTreeMap::new();
+        let mut turn = 0;
+        for (i, result) in results {
+            waiting.insert(i, result);
+            while let Some(result) = waiting.remove(&turn) {
+                done(turn, result?);
+                turn += 1;
+            }
+        }
+        // A failed track leaves a gap only if an earlier one never started,
+        // which cannot happen: indices are handed out in order.
+        ensure!(turn == tracks.len(), "encoding stopped early");
+        Ok(())
+    })
+}
+
 fn tool_version(program: &str) -> Result<String> {
     let out = Command::new(program)
         .arg("-version")
@@ -396,55 +501,17 @@ fn export_with_cache(dir: &Path, dest: &Path, cache: Option<&Path>) -> Result<Re
         escape(&release.artist),
         escape(&release.notes)
     ));
-    for (i, t) in release.tracks.iter().enumerate() {
-        let num = i + 1;
-        let file = format!("{num:02}.mp3");
-        let output = site.join(&file);
-        let status = Command::new("ffmpeg")
-            .args([
-                "-nostdin",
-                "-v",
-                "error",
-                "-xerror",
-                "-protocol_whitelist",
-                "file",
-                "-i",
-            ])
-            .arg(dir.join(&t.file).canonicalize()?)
-            .args([
-                "-map",
-                "0:a:0",
-                "-map_metadata",
-                "-1",
-                "-map_metadata:s:a",
-                "-1",
-                "-map_chapters",
-                "-1",
-                "-ac",
-                "2",
-                "-c:a",
-                "libmp3lame",
-                "-b:a",
-                "320k",
-            ])
-            .arg(site.canonicalize()?.join(&file))
-            .status()?;
-        ensure!(status.success(), "encoding failed for {}", t.file);
-        let (seconds, _) = probe(&output)?;
-        ensure!(
-            (seconds - t.seconds).abs() < 1.0,
-            "duration mismatch for {}",
-            t.file
-        );
-        t.master.verify(local(dir, &t.file)?)?;
-        assets.push(asset(site, file.clone())?);
+    encode_tracks(dir, site, &release.tracks, |i, encoded| {
+        let (num, t) = (i + 1, &release.tracks[i]);
+        let file = encoded.asset.file.clone();
+        assets.push(encoded.asset);
         say(
             "",
             json!({"event":"encoded","track":num,"of":release.tracks.len()}),
         );
-        let secs = seconds.round() as u64;
+        let secs = encoded.seconds.round() as u64;
         page.push_str(&format!("<article><strong>{num:02} &nbsp; {}</strong><span>{}:{:02}</span><div>{}</div>{}<audio controls preload=none src=\"{file}\"></audio><a href=\"{file}\" download>MP3 ↓</a></article>",escape(&t.title),secs/60,secs%60,escape(&t.artist),if t.description.is_empty(){String::new()}else{format!("<p>{}</p>",escape(&t.description))}));
-    }
+    })?;
     page.push_str(
         "<footer><a href=\"checksums.json\">Verify files · SHA-256 / CID</a></footer></main>",
     );
