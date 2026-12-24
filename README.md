@@ -35,6 +35,8 @@ paths and private manifests stay local. FFmpeg selects the first audio stream
 and downmixes multichannel material. Audition before deployment. Preserve
 masters separately, especially for spatial or ultrasonic work.
 
+Tracks are encoded in parallel, one FFmpeg per CPU core.
+
 Export stages a fresh directory under the destination parent. Use a new
 destination each time. Keep a trusted copy of checksums.json. Audit checks
 listed files against it, without authenticating the list or detecting extra files.
@@ -151,6 +153,8 @@ imprint --json plan ./masters did:plc:abcdefghijklmnopqrstuvwx ./release-01
 | complete | publish, verify-published | album |
 | indexed | indexed | uri, status, visible |
 | error | any | message |
+
+`encoded` events arrive in track order, although tracks are encoded in parallel.
 
 A failure is one error event and a non-zero exit status. During publish the
 sign-in library also prints the address to open in a browser as plain text, so

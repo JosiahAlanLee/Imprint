@@ -486,3 +486,56 @@ fn another_program_supplies_metadata_and_reads_events() {
     assert_eq!(e[0]["event"], "error");
     assert!(e[0]["message"].as_str().unwrap().contains("digest"));
 }
+
+#[test]
+fn parallel_encoding_keeps_track_order_and_stops_on_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    fs::create_dir(p.join("masters")).unwrap();
+    // The first track takes far longer to encode than the rest, so with more
+    // than one core the others finish before it.
+    for i in 1..=12 {
+        let seconds = if i == 1 { 90 } else { 1 };
+        assert!(Command::new("ffmpeg")
+            .current_dir(p)
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!(
+                "sine=frequency={}:duration={seconds}",
+                200 + i * 20
+            ))
+            .arg(format!("masters/{i:02}.wav"))
+            .status()
+            .unwrap()
+            .success());
+    }
+    run(p, &["import", "masters"], true);
+    let e = events(p, &["export", "masters", "site", "--no-cache"], true);
+    let order: Vec<_> = e
+        .iter()
+        .filter(|v| v["event"] == "encoded")
+        .map(|v| v["track"].as_u64().unwrap())
+        .collect();
+    assert_eq!(order, (1..=12).collect::<Vec<_>>());
+    let html = fs::read_to_string(p.join("site/index.html")).unwrap();
+    assert!(html.find("src=\"01.mp3\"").unwrap() < html.find("src=\"02.mp3\"").unwrap());
+    assert!(html.contains("<span>1:30</span>"));
+
+    // A track whose length no longer matches fails the export, and nothing
+    // is left at the destination or beside it.
+    let manifest = p.join("masters/imprint.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    data["tracks"][6]["seconds"] = 50.into();
+    fs::write(&manifest, serde_json::to_vec(&data).unwrap()).unwrap();
+    let e = events(p, &["export", "masters", "other", "--no-cache"], false);
+    let message = e.last().unwrap()["message"].as_str().unwrap();
+    assert!(
+        message.contains("duration mismatch for 07.wav"),
+        "{message}"
+    );
+    let mut left: Vec<_> = fs::read_dir(p)
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["masters", "site"]);
+}
