@@ -27,6 +27,10 @@ descriptions are optional and start empty. See [Cover art, tags and
 descriptions](#cover-art-tags-and-descriptions). Import refuses to replace the
 manifest. For a new master, keep the old release and import a new directory.
 
+The page plays the release in order from one player that stays at the bottom of
+the screen, and phones show the track on the lock screen. Where scripts are
+blocked, each track keeps an ordinary audio control instead.
+
 Open site-v1/index.html locally. Deploy only the generated directory to a
 static host you control. It contains a single release page, downloadable
 320 kb/s stereo MP3s and checksums.json. All displayed text and audio are
