@@ -450,6 +450,7 @@ fn export_cache_key(dir: &Path, release: &Release) -> Result<String> {
     let mut material = b"imprint-export-cache-v1\0".to_vec();
     material.extend(serde_json::to_vec(release)?);
     material.extend(include_str!("header.html").as_bytes());
+    material.extend(include_str!("player.html").as_bytes());
     material.extend(tool_version("ffmpeg")?.as_bytes());
     material.extend(tool_version("ffprobe")?.as_bytes());
     if !release.cover.is_empty() {
@@ -515,6 +516,7 @@ fn export_with_cache(dir: &Path, dest: &Path, cache: Option<&Path>) -> Result<Re
     page.push_str(
         "<footer><a href=\"checksums.json\">Verify files · SHA-256 / CID</a></footer></main>",
     );
+    page.push_str(include_str!("player.html"));
     if let Some(file) = cover {
         assets.push(asset(site, file.into())?);
     }

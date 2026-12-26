@@ -1,0 +1,63 @@
+<script>
+// One player for the whole release: tracks run on, only one sounds at a time,
+// and a phone's lock screen shows and controls it. Without scripts, the page
+// keeps an ordinary audio control under each track.
+(() => {
+  const tracks = [...document.querySelectorAll("article")].map(row => {
+    const audio = row.querySelector("audio"), title = row.querySelector("strong");
+    return {row, src: audio.getAttribute("src"), old: audio,
+      number: title.textContent.trim().split(/\s/)[0],
+      title: title.textContent.trim().replace(/^\d+\s+/, ""),
+      artist: row.querySelector("div").textContent};
+  });
+  const album = document.querySelector("h1").textContent;
+  const by = document.querySelector("h2").textContent;
+  const cover = document.querySelector("main > img");
+  const make = (tag, name, text) => {
+    const e = document.createElement(tag);
+    e.className = name;
+    e.textContent = text || "";
+    return e;
+  };
+  const bar = make("div", "bar"), now = make("b", ""), audio = make("audio", "");
+  bar.hidden = true;
+  audio.controls = true;
+  audio.preload = "auto";
+  bar.append(now, audio);
+  document.body.append(bar);
+  let current = -1;
+  const show = () => tracks.forEach((t, i) => {
+    const on = i === current && !audio.paused;
+    t.row.classList.toggle("on", i === current);
+    t.button.textContent = on ? "❚❚" : "▶";
+    t.button.setAttribute("aria-label", (on ? "Pause " : "Play ") + t.title);
+  });
+  const play = i => {
+    if (!tracks[i]) return;
+    if (i !== current) {
+      const t = tracks[current = i];
+      audio.src = t.src;
+      now.textContent = t.number + "  " + t.title;
+      bar.hidden = false;
+      if ("mediaSession" in navigator) {
+        navigator.mediaSession.metadata = new MediaMetadata({title: t.title, artist: t.artist || by, album,
+          artwork: cover ? [{src: cover.src}] : []});
+        navigator.mediaSession.setActionHandler("previoustrack", i > 0 ? () => play(i - 1) : null);
+        navigator.mediaSession.setActionHandler("nexttrack", tracks[i + 1] ? () => play(i + 1) : null);
+      }
+    }
+    // A refusal or a missing file already shows in the player itself.
+    audio.play().catch(() => {});
+  };
+  tracks.forEach((t, i) => {
+    t.button = make("button", "play");
+    t.button.onclick = () => i === current && !audio.paused ? audio.pause() : play(i);
+    t.row.classList.add("playable");
+    t.row.prepend(t.button);
+    t.old.remove();
+  });
+  audio.onplay = audio.onpause = show;
+  audio.onended = () => tracks[current + 1] ? play(current + 1) : show();
+  show();
+})();
+</script>
