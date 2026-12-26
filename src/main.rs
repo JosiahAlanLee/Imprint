@@ -322,6 +322,30 @@ fn escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
+/// Name a downloaded track is saved under, such as "03 Artist - Title.mp3",
+/// without the characters that Windows, macOS or a path separator reserve.
+fn download_name(release: &Release, index: usize) -> String {
+    let t = &release.tracks[index];
+    let name = format!("{:02} {} - {}", index + 1, artist(release, t), t.title);
+    let name: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .take(120)
+        .collect();
+    format!("{}.mp3", name.trim_end())
+}
+/// A track without an artist of its own is by the release artist.
+fn artist<'a>(release: &'a Release, t: &'a Track) -> &'a str {
+    if t.artist.trim().is_empty() {
+        &release.artist
+    } else {
+        &t.artist
+    }
+}
 fn asset(dir: &Path, file: String) -> Result<Asset> {
     Ok(Asset {
         fingerprint: inspect(local(dir, &file)?)?,
@@ -333,36 +357,81 @@ struct Encoded {
     seconds: f64,
 }
 
-fn encode_track(dir: &Path, site: &Path, index: usize, t: &Track) -> Result<Encoded> {
+/// Encode one track. Source metadata is dropped and the text shown on the page
+/// is written instead, so a download still says what it is in a music player.
+fn encode_track(
+    dir: &Path,
+    site: &Path,
+    release: &Release,
+    cover: Option<&str>,
+    index: usize,
+) -> Result<Encoded> {
+    let t = &release.tracks[index];
     let file = format!("{:02}.mp3", index + 1);
     let output = site.join(&file);
-    let status = Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-xerror",
-            "-protocol_whitelist",
-            "file",
-            "-i",
-        ])
-        .arg(dir.join(&t.file).canonicalize()?)
-        .args([
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-nostdin",
+        "-v",
+        "error",
+        "-xerror",
+        "-protocol_whitelist",
+        "file",
+        "-i",
+    ])
+    .arg(dir.join(&t.file).canonicalize()?);
+    if let Some(cover) = cover {
+        cmd.args(["-protocol_whitelist", "file", "-i"])
+            .arg(site.join(cover).canonicalize()?);
+    }
+    cmd.args(["-map", "0:a:0"]);
+    if cover.is_some() {
+        // The staged cover is already clean. A copy of at most 1000 pixels
+        // keeps a large original from being repeated in every track.
+        cmd.args([
             "-map",
-            "0:a:0",
-            "-map_metadata",
-            "-1",
-            "-map_metadata:s:a",
-            "-1",
-            "-map_chapters",
-            "-1",
-            "-ac",
-            "2",
-            "-c:a",
-            "libmp3lame",
-            "-b:a",
-            "320k",
-        ])
+            "1:v:0",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "mjpeg",
+            "-vf",
+            "scale='min(1000,iw)':'min(1000,ih)':force_original_aspect_ratio=decrease",
+            "-pix_fmt",
+            "yuvj420p",
+            "-q:v",
+            "3",
+            "-flags:v",
+            "+bitexact",
+            "-disposition:v",
+            "attached_pic",
+        ]);
+    }
+    cmd.args([
+        "-map_metadata",
+        "-1",
+        "-map_metadata:s:a",
+        "-1",
+        "-map_chapters",
+        "-1",
+        "-id3v2_version",
+        "3",
+    ]);
+    let number = format!("{}/{}", index + 1, release.tracks.len());
+    for (key, value) in [
+        ("title", t.title.as_str()),
+        ("artist", artist(release, t)),
+        ("album", &release.title),
+        ("album_artist", &release.artist),
+        ("track", &number),
+    ] {
+        cmd.arg("-metadata").arg(format!("{key}={value}"));
+    }
+    if cover.is_some() {
+        cmd.args(["-metadata:s:v", "comment=Cover (front)"]);
+    }
+    let status = cmd
+        .args(["-ac", "2", "-c:a", "libmp3lame", "-b:a", "320k"])
         .arg(site.canonicalize()?.join(&file))
         .status()?;
     ensure!(status.success(), "encoding failed for {}", t.file);
@@ -386,9 +455,11 @@ fn encode_track(dir: &Path, site: &Path, index: usize, t: &Track) -> Result<Enco
 fn encode_tracks(
     dir: &Path,
     site: &Path,
-    tracks: &[Track],
+    release: &Release,
+    cover: Option<&str>,
     mut done: impl FnMut(usize, Encoded),
 ) -> Result<()> {
+    let tracks = &release.tracks;
     let workers = thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(tracks.len());
@@ -400,8 +471,10 @@ fn encode_tracks(
             scope.spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(t) = tracks.get(i) else { break };
-                    let result = encode_track(dir, site, i, t);
+                    if i >= tracks.len() {
+                        break;
+                    }
+                    let result = encode_track(dir, site, release, cover, i);
                     if result.is_err() {
                         stop.store(true, Ordering::Relaxed);
                     }
@@ -447,7 +520,7 @@ fn export_cache_key(dir: &Path, release: &Release) -> Result<String> {
     // Bump the domain version whenever export semantics change. Source master
     // fingerprints, all display metadata, cover bytes and tool versions bind
     // the key; a cache hit never bypasses verified().
-    let mut material = b"imprint-export-cache-v1\0".to_vec();
+    let mut material = b"imprint-export-cache-v2\0".to_vec();
     material.extend(serde_json::to_vec(release)?);
     material.extend(include_str!("header.html").as_bytes());
     material.extend(include_str!("player.html").as_bytes());
@@ -502,7 +575,7 @@ fn export_with_cache(dir: &Path, dest: &Path, cache: Option<&Path>) -> Result<Re
         escape(&release.artist),
         escape(&release.notes)
     ));
-    encode_tracks(dir, site, &release.tracks, |i, encoded| {
+    encode_tracks(dir, site, &release, cover, |i, encoded| {
         let (num, t) = (i + 1, &release.tracks[i]);
         let file = encoded.asset.file.clone();
         assets.push(encoded.asset);
@@ -511,7 +584,7 @@ fn export_with_cache(dir: &Path, dest: &Path, cache: Option<&Path>) -> Result<Re
             json!({"event":"encoded","track":num,"of":release.tracks.len()}),
         );
         let secs = encoded.seconds.round() as u64;
-        page.push_str(&format!("<article><strong>{num:02} &nbsp; {}</strong><span>{}:{:02}</span><div>{}</div>{}<audio controls preload=none src=\"{file}\"></audio><a href=\"{file}\" download>MP3 ↓</a></article>",escape(&t.title),secs/60,secs%60,escape(&t.artist),if t.description.is_empty(){String::new()}else{format!("<p>{}</p>",escape(&t.description))}));
+        page.push_str(&format!("<article><strong>{num:02} &nbsp; {}</strong><span>{}:{:02}</span><div>{}</div>{}<audio controls preload=none src=\"{file}\"></audio><a href=\"{file}\" download=\"{}\">MP3 ↓</a></article>",escape(&t.title),secs/60,secs%60,escape(&t.artist),if t.description.is_empty(){String::new()}else{format!("<p>{}</p>",escape(&t.description))},escape(&download_name(&release, i))));
     })?;
     page.push_str(
         "<footer><a href=\"checksums.json\">Verify files · SHA-256 / CID</a></footer></main>",

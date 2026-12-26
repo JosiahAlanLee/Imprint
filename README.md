@@ -33,9 +33,11 @@ blocked, each track keeps an ordinary audio control instead.
 
 Open site-v1/index.html locally. Deploy only the generated directory to a
 static host you control. It contains a single release page, downloadable
-320 kb/s stereo MP3s and checksums.json. All displayed text and audio are
-public once deployed. Original files, comments, embedded artwork, source
-paths and private manifests stay local. FFmpeg selects the first audio stream
+320 kb/s stereo MP3s and checksums.json. Each MP3 is tagged with its title,
+artist, album and track number from imprint.json, carries the cover at up to 1000
+pixels, and is saved under a name such as `03 Artist - Title.mp3`. All displayed
+text and audio are public once deployed. Original files, their comments and
+embedded artwork, source paths and private manifests stay local. FFmpeg selects the first audio stream
 and downmixes multichannel material. Audition before deployment. Preserve
 masters separately, especially for spatial or ultrasonic work.
 
